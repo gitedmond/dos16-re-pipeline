@@ -283,7 +283,7 @@ def _emit_struct_c(node: StructNode, indent: int) -> list[str]:
         return lines
 
     if isinstance(node, LabelNode):
-        lines.append(f"L_{node.addr:08X}:")
+        lines.append(f"L_{node.addr:08X}: ;")
         return lines
 
     if isinstance(node, GotoNode):

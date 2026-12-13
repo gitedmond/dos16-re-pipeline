@@ -159,6 +159,7 @@ def structure_cfg(ir_func: IRFunction) -> StructNode:
                 break
 
             bb = blocks[cur]
+            seq.append(LabelNode(cur))
 
             # 1. Check for `do { ... } while (cond)` self-loop or small backward-latch loop
             if cur in loop_headers and _is_do_while_loop(cur, blocks, pos_map):
@@ -311,6 +312,7 @@ def structure_cfg(ir_func: IRFunction) -> StructNode:
 
         return SeqNode(seq) if len(seq) != 1 else seq[0]
 
+    # Emit entry region and any unvisited blocks
     root = _emit_region(ir_func.entry_addr, set())
 
     # Emit any unvisited reachable/orphan blocks with explicit labels so nothing is silently dropped
@@ -321,9 +323,10 @@ def structure_cfg(ir_func: IRFunction) -> StructNode:
             if ua not in visited:
                 all_nodes.append(LabelNode(ua))
                 all_nodes.append(_emit_region(ua, set()))
-        return SeqNode(all_nodes)
+        root = SeqNode(all_nodes)
 
-    return root
+    # Guarantee every GotoNode target has a defined LabelNode (eliminating C99 undefined-label errors)
+    return _ensure_goto_labels(root, ir_func)
 
 
 def _try_inline_return_tail(start: int, blocks: dict[int, BasicBlock]) -> StructNode | None:
@@ -569,4 +572,72 @@ def _try_structure_jump_table_switch(
         def_body = emit_region_fn(default_block, case_stop)
 
     return prefix_nodes, SwitchNode(expr=sw_jump.expr, cases=cases, default_body=def_body), merge_addr
+
+
+def _ensure_goto_labels(root: StructNode, ir_func: IRFunction) -> StructNode:
+    """Prune unreferenced provisional labels, deduplicate labels, and append any missing GotoNode targets."""
+    goto_targets: set[int] = set()
+
+    def _collect_gotos(node: StructNode) -> None:
+        if isinstance(node, GotoNode):
+            goto_targets.add(node.target)
+        elif isinstance(node, SeqNode):
+            for c in node.nodes:
+                _collect_gotos(c)
+        elif isinstance(node, IfNode):
+            _collect_gotos(node.then_body)
+            if node.else_body is not None:
+                _collect_gotos(node.else_body)
+        elif isinstance(node, (WhileNode, DoWhileNode)):
+            _collect_gotos(node.body)
+        elif isinstance(node, SwitchNode):
+            for c in node.cases:
+                _collect_gotos(c.body)
+            if node.default_body is not None:
+                _collect_gotos(node.default_body)
+
+    _collect_gotos(root)
+
+    defined_labels: set[int] = set()
+
+    def _prune(node: StructNode) -> StructNode | None:
+        if isinstance(node, LabelNode):
+            if node.addr in goto_targets and node.addr not in defined_labels:
+                defined_labels.add(node.addr)
+                return node
+            return None
+        if isinstance(node, SeqNode):
+            kept: list[StructNode] = []
+            for c in node.nodes:
+                res = _prune(c)
+                if res is not None:
+                    kept.append(res)
+            return SeqNode(kept)
+        if isinstance(node, IfNode):
+            t = _prune(node.then_body) or SeqNode([])
+            e = _prune(node.else_body) if node.else_body is not None else None
+            return IfNode(cond=node.cond, then_body=t, else_body=e)
+        if isinstance(node, WhileNode):
+            return WhileNode(cond=node.cond, body=_prune(node.body) or SeqNode([]))
+        if isinstance(node, DoWhileNode):
+            return DoWhileNode(body=_prune(node.body) or SeqNode([]), cond=node.cond)
+        if isinstance(node, SwitchNode):
+            new_cases = [
+                SwitchCase(value=c.value, body=_prune(c.body) or SeqNode([]))
+                for c in node.cases
+            ]
+            new_def = _prune(node.default_body) if node.default_body is not None else None
+            return SwitchNode(expr=node.expr, cases=new_cases, default_body=new_def)
+        return node
+
+    pruned = _prune(root) or SeqNode([])
+    missing = sorted(goto_targets - defined_labels)
+    if not missing:
+        return pruned
+
+    tail: list[StructNode] = [LabelNode(addr) for addr in missing]
+    if isinstance(pruned, SeqNode):
+        return SeqNode(pruned.nodes + tail)
+    return SeqNode([pruned] + tail)
+
 

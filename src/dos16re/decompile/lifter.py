@@ -34,11 +34,11 @@ from dos16re.models import FunctionInfo
 
 _BP_RE = re.compile(r"(byte|word|dword)?\s*(?:ptr\s+)?(?:ss:)?\[bp\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)\]", re.IGNORECASE)
 _MEM_RE = re.compile(
-    r"(byte|word|dword|qword)?\s*(?:ptr\s+)?(?:(ds|es|ss|cs):)?\[([^\]]+)\]",
+    r"(byte|word|dword|qword|tbyte|fword|xword)?\s*(?:ptr\s+)?(?:(ds|es|ss|cs|fs|gs):)?\[([^\]]+)\]",
     re.IGNORECASE,
 )
-_SIZE_WORDS = {"byte": 1, "word": 2, "dword": 4, "qword": 8}
-_REGS_16 = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "ds", "es", "ss", "cs"}
+_SIZE_WORDS = {"byte": 1, "word": 2, "dword": 4, "qword": 8, "tbyte": 10, "fword": 6, "xword": 10}
+_REGS_16 = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "ds", "es", "ss", "cs", "fs", "gs"}
 _REGS_8 = {"al", "ah", "bl", "bh", "cl", "ch", "dl", "dh"}
 
 _JCC_COND_MAP: dict[str, tuple[str, bool]] = {
@@ -68,11 +68,17 @@ _JCC_COND_MAP: dict[str, tuple[str, bool]] = {
     "jns": (">=", True),
 }
 
+_VALID_C_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
 
 def _try_int(s: str) -> int | None:
     s = s.strip()
+    if not s:
+        return None
     try:
-        return int(s, 16) if s.lower().startswith("0x") else int(s)
+        if s.lower().startswith(("0x", "-0x", "+0x")):
+            return int(s, 16)
+        return int(s, 10)
     except ValueError:
         return None
 
@@ -330,7 +336,15 @@ def lift_function(
                 ann = f"trace: {ia['label']} @ data+0x{ia['effective_offset']:04X}"
             return MemLoad(seg=seg, addr=addr_expr, size=sz, annotation=ann), sz
 
-        return Var(op_l, size=2), 2
+        st_m = re.fullmatch(r"st\((\d+)\)", op_l)
+        if st_m:
+            r = f"st{st_m.group(1)}"
+            ir_func.used_regs.add(r)
+            return Var(r, size=8), 8
+        if _VALID_C_IDENT_RE.fullmatch(op_l):
+            ir_func.used_regs.add(op_l)
+            return Var(op_l, size=2), 2
+        return Const(0, size=2), 2
 
     # Lift each basic block
     for b_idx, b_addr in enumerate(ir_func.ordered_addrs):
@@ -772,8 +786,12 @@ def lift_function(
                 dst_e, dsz = _lift_operand(ops[0], ins, static_link_reg)
                 if isinstance(dst_e, MemLoad):
                     bb.stmts.append(MemStore(dst_e.seg, dst_e.addr, val_e, size=dsz, annotation=dst_e.annotation))
+                elif isinstance(dst_e, Var):
+                    bb.stmts.append(Assign(dst_e.name, val_e, size=dsz))
+                elif _VALID_C_IDENT_RE.fullmatch(ops[0].strip().lower()):
+                    bb.stmts.append(Assign(ops[0].strip().lower(), val_e, size=dsz))
                 else:
-                    bb.stmts.append(Assign(ops[0].lower(), val_e, size=dsz))
+                    bb.stmts.append(CommentStmt(f"asm @ 0x{ins.offset:04X}: {ins.mnemonic} {ins.op_str}".strip()))
                 i += 1
                 continue
 
@@ -810,8 +828,11 @@ def _parse_mem_inner(inner: str, ir_func: IRFunction) -> Expr:
             term = Const(imm, size=2)
         else:
             r = tok.lower()
-            ir_func.used_regs.add(r)
-            term = Var(r, size=2)
+            if _VALID_C_IDENT_RE.fullmatch(r):
+                ir_func.used_regs.add(r)
+                term = Var(r, size=2)
+            else:
+                term = Const(0, size=2)
         if expr is None:
             expr = UnaryOp("-", term) if sign == "-" else term
         else:
@@ -845,7 +866,11 @@ def _emit_store_or_assign(
             )
         )
     else:
-        bb.stmts.append(Assign(dst_text.strip().lower(), val_expr, size=eff_sz))
+        cand = dst_text.strip().lower()
+        if _VALID_C_IDENT_RE.fullmatch(cand):
+            bb.stmts.append(Assign(cand, val_expr, size=eff_sz))
+        else:
+            bb.stmts.append(CommentStmt(f"asm @ 0x{ins.offset:04X}: {ins.mnemonic} {ins.op_str}".strip()))
 
 
 def _pop_pascal_call_args(
@@ -866,20 +891,34 @@ def _pop_pascal_call_args(
         popped = _pop_n_bytes(arg_stack, needed_bytes)
         # Reconstruct 32-bit float/int pairs pushed hi-then-lo
         if any(pt in ("float", "int32_t", "uint32_t") for pt in sig.param_types):
-            return _group_typed_args(popped, sig.param_types)
-        return [e for e, _ in popped]
-
-    if callee_info is not None and callee_info.stack_cleanup_bytes > 0:
-        popped = _pop_n_bytes(arg_stack, callee_info.stack_cleanup_bytes)
-        return [e for e, _ in popped]
+            args = _group_typed_args(popped, sig.param_types)
+        else:
+            args = [e for e, _ in popped]
+        while len(args) < sig.arity:
+            args.append(Const(0, size=2))
+        return args[: sig.arity]
 
     if callee_info is not None and callee_info.params:
-        needed_bytes = sum(p.size for p in callee_info.params)
+        expected_arity = len(callee_info.params)
+        needed_bytes = (
+            callee_info.stack_cleanup_bytes
+            if callee_info.stack_cleanup_bytes > 0
+            else sum(p.size for p in callee_info.params)
+        )
         popped = _pop_n_bytes(arg_stack, needed_bytes)
         if callee_info.calling_convention == "cdecl":
             # cdecl pushes right-to-left, so reverse back to left-to-right source argument order
-            return [e for e, _ in reversed(popped)]
-        return [e for e, _ in popped]
+            args = [e for e, _ in reversed(popped)]
+        else:
+            args = [e for e, _ in popped]
+        while len(args) < expected_arity:
+            args.append(Const(0, size=2))
+        return args[:expected_arity]
+
+    if callee_info is not None and callee_info.stack_cleanup_bytes > 0:
+        # Callee signature has 0 inferred params in C, so consume stack args without passing extra args
+        _pop_n_bytes(arg_stack, callee_info.stack_cleanup_bytes)
+        return []
 
     return []
 

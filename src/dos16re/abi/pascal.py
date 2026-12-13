@@ -74,6 +74,7 @@ def discover_and_analyze_functions(
                     region_starts[reg.region_id].add(i0.flat_addr)
 
     functions: dict[int, FunctionInfo] = {}
+    used_names: set[str] = set()
 
     for reg in code_regions:
         insns = xref_db.instructions_by_region.get(reg.region_id, [])
@@ -117,6 +118,13 @@ def discover_and_analyze_functions(
             else:
                 prefix = f"ovl{reg.overlay_id}_sub" if reg.overlay_id is not None else "sub"
                 name = f"{prefix}_{orig_off:04X}"
+
+            if name in used_names:
+                cand = f"{name}_{orig_off:04X}"
+                if cand in used_names:
+                    cand = f"{name}_{start_addr:05X}"
+                name = cand
+            used_names.add(name)
 
             info = _analyze_function_abi(
                 name=name,
@@ -195,13 +203,17 @@ def _analyze_function_abi(
             is_far = True
             if ins.op_str.strip():
                 try:
-                    stack_cleanup = max(stack_cleanup, _parse_int(ins.op_str))
+                    val = _parse_int(ins.op_str)
+                    if 0 < val <= 64 and val % 2 == 0:
+                        stack_cleanup = max(stack_cleanup, val)
                 except ValueError:
                     pass
         elif ins.mnemonic == "ret":
             if ins.op_str.strip():
                 try:
-                    stack_cleanup = max(stack_cleanup, _parse_int(ins.op_str))
+                    val = _parse_int(ins.op_str)
+                    if 0 < val <= 64 and val % 2 == 0:
+                        stack_cleanup = max(stack_cleanup, val)
                 except ValueError:
                     pass
 
