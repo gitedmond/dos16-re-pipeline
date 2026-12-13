@@ -18,7 +18,7 @@ _JCC = [
     "jo", "jno", "jb", "jae", "je", "jne", "jbe", "ja",
     "js", "jns", "jp", "jnp", "jl", "jge", "jle", "jg",
 ]
-_SEG_PREFIX = {0x26: "es", 0x2E: "cs", 0x36: "ss", 0x3E: "ds"}
+_SEG_PREFIX = {0x26: "es", 0x2E: "cs", 0x36: "ss", 0x3E: "ds", 0x64: "fs", 0x65: "gs"}
 
 
 @dataclass
@@ -372,7 +372,9 @@ def decode_pure_python_16(code: bytes, pos: int) -> DecodedInsn:
     p = pos + 1
 
     def _ret(mnem: str, op_str: str, end: int, ops: list[DecodedOp] | None = None) -> DecodedInsn:
-        if rep_prefix and mnem in ("cmpsb", "cmpsw", "movsb", "movsw", "stosb", "stosw", "scasb", "scasw"):
+        if rep_prefix and mnem in (
+            "cmpsb", "cmpsw", "movsb", "movsw", "stosb", "stosw", "scasb", "scasw", "lodsb", "lodsw",
+        ):
             mnem = f"{rep_prefix} {mnem}"
         return DecodedInsn(start, end - start, mnem, op_str, code[start:end], ops or [])
 
@@ -394,42 +396,68 @@ def decode_pure_python_16(code: bytes, pos: int) -> DecodedInsn:
     if 0x91 <= op <= 0x97:
         r = _REG16[op - 0x90]
         return _ret("xchg", f"ax, {r}", p, [DecodedOp("reg", "ax"), DecodedOp("reg", r)])
-    if op == 0x98:
-        return _ret("cbw", "", p)
-    if op == 0x99:
-        return _ret("cwd", "", p)
-    if op == 0x9E:
-        return _ret("sahf", "", p)
-    if op == 0x9F:
-        return _ret("lahf", "", p)
-    if op == 0x9B:
-        return _ret("fwait", "", p)
-    if op == 0xC3:
-        return _ret("ret", "", p)
-    if op == 0xCB:
-        return _ret("retf", "", p)
-    if op == 0xCF:
-        return _ret("iret", "", p)
-    if op == 0xC9:
-        return _ret("leave", "", p)
-    if op == 0xFC:
-        return _ret("cld", "", p)
-    if op == 0xFD:
-        return _ret("std", "", p)
-    if op == 0xF4:
-        return _ret("hlt", "", p)
-    if op == 0xA4:
-        return _ret("movsb", "", p)
-    if op == 0xA5:
-        return _ret("movsw", "", p)
-    if op == 0xA6:
-        return _ret("cmpsb", "", p)
-    if op == 0xA7:
-        return _ret("cmpsw", "", p)
-    if op == 0xAA:
-        return _ret("stosb", "", p)
-    if op == 0xAB:
-        return _ret("stosw", "", p)
+    _SIMPLE_1B = {
+        0x27: "daa",
+        0x2F: "das",
+        0x37: "aaa",
+        0x3F: "aas",
+        0x60: "pusha",
+        0x61: "popa",
+        0x6C: "insb",
+        0x6D: "insw",
+        0x6E: "outsb",
+        0x6F: "outsw",
+        0x98: "cbw",
+        0x99: "cwd",
+        0x9B: "fwait",
+        0x9C: "pushf",
+        0x9D: "popf",
+        0x9E: "sahf",
+        0x9F: "lahf",
+        0xA4: "movsb",
+        0xA5: "movsw",
+        0xA6: "cmpsb",
+        0xA7: "cmpsw",
+        0xAA: "stosb",
+        0xAB: "stosw",
+        0xAC: "lodsb",
+        0xAD: "lodsw",
+        0xAE: "scasb",
+        0xAF: "scasw",
+        0xC3: "ret",
+        0xC9: "leave",
+        0xCB: "retf",
+        0xCC: "int3",
+        0xCE: "into",
+        0xCF: "iret",
+        0xD7: "xlatb",
+        0xF4: "hlt",
+        0xF5: "cmc",
+        0xF8: "clc",
+        0xF9: "stc",
+        0xFA: "cli",
+        0xFB: "sti",
+        0xFC: "cld",
+        0xFD: "std",
+    }
+    if op in _SIMPLE_1B:
+        return _ret(_SIMPLE_1B[op], "", p)
+    if op == 0xEC:
+        return _ret("in", "al, dx", p, [DecodedOp("reg", "al", size=1), DecodedOp("reg", "dx")])
+    if op == 0xED:
+        return _ret("in", "ax, dx", p, [DecodedOp("reg", "ax"), DecodedOp("reg", "dx")])
+    if op == 0xEE:
+        return _ret("out", "dx, al", p, [DecodedOp("reg", "dx"), DecodedOp("reg", "al", size=1)])
+    if op == 0xEF:
+        return _ret("out", "dx, ax", p, [DecodedOp("reg", "dx"), DecodedOp("reg", "ax")])
+    if op in (0xE4, 0xE5) and p + 1 <= n:
+        port = code[p]
+        reg = "ax" if op == 0xE5 else "al"
+        return _ret("in", f"{reg}, {_fmt_imm(port)}", p + 1, [DecodedOp("reg", reg, size=2 if op == 0xE5 else 1), DecodedOp("imm", _fmt_imm(port), imm=port, size=1)])
+    if op in (0xE6, 0xE7) and p + 1 <= n:
+        port = code[p]
+        reg = "ax" if op == 0xE7 else "al"
+        return _ret("out", f"{_fmt_imm(port)}, {reg}", p + 1, [DecodedOp("imm", _fmt_imm(port), imm=port, size=1), DecodedOp("reg", reg, size=2 if op == 0xE7 else 1)])
     if op in (0x06, 0x0E, 0x16, 0x1E):
         sr = _SREG[(op >> 3) & 3]
         return _ret("push", sr, p, [DecodedOp("reg", sr)])
@@ -484,10 +512,11 @@ def decode_pure_python_16(code: bytes, pos: int) -> DecodedInsn:
         rel = struct.unpack_from("<b", code, p)[0]
         tgt = (p + 1 + rel) & 0xFFFF
         return _ret(_JCC[op - 0x70], f"0x{tgt:x}", p + 1, [DecodedOp("imm", f"0x{tgt:x}", imm=tgt)])
-    if op == 0xE2 and p + 1 <= n:
+    if op in (0xE0, 0xE1, 0xE2, 0xE3) and p + 1 <= n:
         rel = struct.unpack_from("<b", code, p)[0]
         tgt = (p + 1 + rel) & 0xFFFF
-        return _ret("loop", f"0x{tgt:x}", p + 1, [DecodedOp("imm", f"0x{tgt:x}", imm=tgt)])
+        mnem = {0xE0: "loopne", 0xE1: "loope", 0xE2: "loop", 0xE3: "jcxz"}[op]
+        return _ret(mnem, f"0x{tgt:x}", p + 1, [DecodedOp("imm", f"0x{tgt:x}", imm=tgt)])
     if op == 0xEB and p + 1 <= n:
         rel = struct.unpack_from("<b", code, p)[0]
         tgt = (p + 1 + rel) & 0xFFFF
@@ -556,6 +585,16 @@ def decode_pure_python_16(code: bytes, pos: int) -> DecodedInsn:
     if op == 0xA9 and p + 2 <= n:
         imm = struct.unpack_from("<H", code, p)[0]
         return _ret("test", f"ax, {_fmt_imm(imm)}", p + 2, [DecodedOp("reg", "ax"), DecodedOp("imm", _fmt_imm(imm), imm=imm)])
+
+    # XCHG r/m, r (86, 87) & POP r/m16 (8F /0)
+    if op in (0x86, 0x87) and p < n:
+        is_word = op == 0x87
+        r = (_REG16 if is_word else _REG8)[(code[p] >> 3) & 7]
+        rm_s, clen, rm_op = _decode_rm_operand(code, p, seg_override, is_word)
+        return _ret("xchg", f"{rm_s}, {r}", p + clen, [rm_op, DecodedOp("reg", r, size=2 if is_word else 1)])
+    if op == 0x8F and p < n and ((code[p] >> 3) & 7) == 0:
+        rm_s, clen, rm_op = _decode_rm_operand(code, p, seg_override, True)
+        return _ret("pop", rm_s, p + clen, [rm_op])
 
     # MOV r/m, r / r, r/m / sreg (88..8C, 8E) & LEA (8D)
     if op in (0x88, 0x89, 0x8A, 0x8B) and p < n:
