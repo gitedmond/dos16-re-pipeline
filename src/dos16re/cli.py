@@ -1067,6 +1067,32 @@ def _cmd_coverage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_spec(args: argparse.Namespace) -> int:
+    from dos16re.export.spec_pack import export_clean_room_spec_pack
+
+    _image, program, xrefs, functions, _enrichment, _matcher = _load_pipeline(
+        args.target,
+        trace_path=getattr(args, "trace", None),
+        sigs_path=getattr(args, "sigs", None),
+    )
+    summary = export_clean_room_spec_pack(
+        program,
+        xrefs,
+        functions,
+        entry_funcs=list(args.entry or []),
+        out_dir=args.out,
+        fileio_log=args.fileio,
+        data_dir=args.data_dir,
+        screen_snaps=list(args.snap or []),
+        oracle_cases_path=args.oracle_cases,
+    )
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "export-spec", "data": summary}, indent=2))
+    else:
+        print(f"Exported clean-room spec pack to {summary['out_dir']} ({summary['function_count']} functions)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dos16re",
@@ -1208,6 +1234,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_cov.add_argument("--out", default=None, help="Optional output Markdown report path")
     p_cov.add_argument("--json", action="store_true", help="Output JSON")
     p_cov.set_defaults(func_handler=_cmd_coverage)
+
+    p_es = sub.add_parser("export-spec", help="Export a clean-room specification & golden test pack for a subsystem")
+    _add_common(p_es)
+    p_es.add_argument("--entry", action="append", default=[], help="Entry function name (repeatable; defaults to all)")
+    p_es.add_argument("--fileio", default=None, help="Optional fileio.log for binary schema recovery")
+    p_es.add_argument("--data-dir", default=None, help="Optional directory of sample binary data files")
+    p_es.add_argument("--snap", action="append", default=[], help="Optional harness screen snapshot .txt (repeatable)")
+    p_es.add_argument("--oracle-cases", default=None, help="Optional captured golden oracle cases JSON")
+    p_es.add_argument("--out", required=True, help="Output directory for clean-room spec pack")
+    p_es.add_argument("--json", action="store_true", help="Output JSON")
+    p_es.set_defaults(func_handler=_cmd_export_spec)
 
     p_ww = sub.add_parser("who-writes", help="Find all static and trace-confirmed instructions that write to <seg:off | DS:off>")
     _add_common(p_ww)
