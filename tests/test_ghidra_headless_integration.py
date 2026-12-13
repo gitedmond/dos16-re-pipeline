@@ -293,5 +293,5 @@ def test_live_headless_ghidra_jvm_import(tmp_path: Path, capsys) -> None:
 
     data = json.loads(verify_json.read_text(encoding="utf-8"))
     assert len(data["overlay_blocks"]) >= 3, f"Expected >= 3 Ghidra OVERLAY blocks, got: {data}"
-    assert data["label_count"] > 0
-    assert data["reference_count"] > 0
+    assert data["label_count"] > 0, f"No labels created: {data}\nSTDOUT:\n{proc.stdout}"
+    assert data["reference_count"] > 0, f"No references created: {data}\nSTDOUT:\n{proc.stdout}"
