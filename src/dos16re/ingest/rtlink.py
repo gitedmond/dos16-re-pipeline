@@ -364,29 +364,107 @@ def is_16bit_prologue(buf: bytes, pos: int) -> tuple[bool, float, str]:
     return False, 0.0, ""
 
 
+def _quick_dump_match_score(
+    candidate_slice: bytes,
+    dump_blobs: list[bytes],
+) -> float:
+    """Fast check whether `candidate_slice` appears at any paragraph-aligned offset in any supplied 1 MB dump."""
+    if not dump_blobs or len(candidate_slice) < 8:
+        return 0.0
+    anchors = _extract_overlay_anchors(candidate_slice, [], max_anchors=4)
+    if not anchors:
+        return 0.0
+    best = 0.0
+    eff_len = len(candidate_slice)
+    while eff_len > 16 and candidate_slice[eff_len - 1] == 0:
+        eff_len -= 1
+    trimmed = candidate_slice[:eff_len]
+    for db in dump_blobs:
+        dlen = len(db)
+        tried: set[int] = set()
+        for a_off, a_bytes in anchors:
+            pos = 0
+            hits = 0
+            while hits < 12:
+                h = db.find(a_bytes, pos)
+                if h < 0:
+                    break
+                base_phys = h - a_off
+                if base_phys >= 0 and (base_phys & 0xF) == 0 and base_phys not in tried:
+                    tried.add(base_phys)
+                    avail = min(eff_len, dlen - base_phys)
+                    if avail >= 8:
+                        sc = _masked_overlay_similarity(trimmed[:avail], db[base_phys : base_phys + avail], [])
+                        if sc > best:
+                            best = sc
+                            if best >= 0.95:
+                                return best
+                pos = h + 1
+                hits += 1
+    return best
+
+
 def solve_overlay_file_offsets(
     source_blobs: dict[str, bytes],
     thunks: list[ThunkEntry],
     *,
     align: int = 16,
     min_start_by_source: dict[str, int] | None = None,
+    dump_blobs: list[bytes] | None = None,
 ) -> dict[int, OverlaySolveReport]:
     """Solve each overlay's raw file start offset `S` by aligning thunk targets to 16-bit prologues.
 
-    Returns `{overlay_id: OverlaySolveReport}` with agreement counts, confidence, and conflicts.
+    Disambiguates 1-target (and tied) overlays using prologue/epilogue validity, outgoing far-call
+    agreement with known thunk addresses, monotone overlay layout order, and dump ground-truth
+    matching when dumps are provided. Returns `{overlay_id: OverlaySolveReport}` with ranked
+    candidates, confidence, and conflicts.
     """
     targets_by_ovl: dict[int, list[int]] = {}
     seg_by_ovl: dict[int, int] = {}
+    known_thunk_seg_offs: set[tuple[int, int]] = set()
     for t in thunks:
         targets_by_ovl.setdefault(t.target_overlay_id, [])
         if t.target_offset not in targets_by_ovl[t.target_overlay_id]:
             targets_by_ovl[t.target_overlay_id].append(t.target_offset)
         if t.target_seg is not None and t.target_overlay_id not in seg_by_ovl:
             seg_by_ovl[t.target_overlay_id] = t.target_seg
+        known_thunk_seg_offs.add((t.resident_segment & 0xFFFF, t.resident_offset & 0xFFFF))
 
     min_starts = min_start_by_source or {}
     reports: dict[int, OverlaySolveReport] = {}
     claimed_starts: set[tuple[str, int]] = set()
+    prev_solved_by_src: dict[str, int] = {}
+    dump_match_cache: dict[tuple[str, int], float] = {}
+
+    # Pre-index every 16-bit prologue offset per source file ONCE so solving 100+ overlays across large EXEs is O(prologues)
+    prologues_by_src: dict[str, list[int]] = {}
+    for src_name, blob in source_blobs.items():
+        min_s = min_starts.get(src_name, 0)
+        n_b = len(blob)
+        p_offs: list[int] = []
+        # Fast C-speed scan for `55` (push bp), `8C D8 55`, `1E 55`, `C8` (enter)
+        pos_55 = min_s
+        while pos_55 + 3 <= n_b:
+            hit = blob.find(b"\x55", pos_55)
+            if hit < 0 or hit + 3 > n_b:
+                break
+            b1, b2 = blob[hit + 1], blob[hit + 2]
+            if (b1 == 0x8B and b2 == 0xEC) or (b1 == 0x89 and b2 == 0xE5):
+                p_offs.append(hit)
+                if hit >= 2 and blob[hit - 2] == 0x8C and blob[hit - 1] == 0xD8:
+                    p_offs.append(hit - 2)
+                if hit >= 1 and blob[hit - 1] == 0x1E:
+                    p_offs.append(hit - 1)
+            pos_55 = hit + 1
+        pos_c8 = min_s
+        while pos_c8 + 4 <= n_b:
+            hit = blob.find(b"\xC8", pos_c8)
+            if hit < 0 or hit + 4 > n_b:
+                break
+            if blob[hit + 3] <= 8:
+                p_offs.append(hit)
+            pos_c8 = hit + 1
+        prologues_by_src[src_name] = sorted(set(p_offs))
 
     for ovl_id in sorted(targets_by_ovl.keys()):
         targets = sorted(targets_by_ovl[ovl_id])
@@ -394,9 +472,9 @@ def solve_overlay_file_offsets(
         max_tgt = max(targets)
         total = len(targets)
 
-        best_candidates: list[tuple[int, float, str, int, list[dict[str, Any]]]] = []
         best_agreed = -1
-        best_score = -1.0
+        # Collect all candidates achieving `best_agreed` so we can rank them with multi-signal scoring
+        top_tier: list[tuple[float, str, int, list[dict[str, Any]]]] = []
 
         for src_name, blob in source_blobs.items():
             min_s = min_starts.get(src_name, 0)
@@ -404,14 +482,19 @@ def solve_overlay_file_offsets(
             if limit < min_s:
                 continue
 
-            # Align starting position up to `align`
-            start_s = ((min_s + align - 1) // align) * align if align > 1 else min_s
             step = max(1, align)
+            # Derive candidate starts `s` directly from pre-indexed prologues (`s = p - tgt`)!
+            cand_s_set: set[int] = set()
+            for tgt in targets:
+                for p in prologues_by_src.get(src_name, ()):
+                    s = p - tgt
+                    if min_s <= s <= limit and (step <= 1 or (s % step) == 0):
+                        cand_s_set.add(s)
 
-            for s in range(start_s, limit + 1, step):
+            for s in sorted(cand_s_set):
                 if (src_name, s) in claimed_starts:
                     continue
-                # If `s` is immediately preceded by an RTLO overlay header with a DIFFERENT runtime segment, skip it!
+                # Skip RTLO-headed overlay blocks declaring a different runtime segment
                 if s >= 16 and blob[s - 16 : s - 12] == b"RTLO" and expected_seg is not None:
                     rtlo_seg = struct.unpack_from("<H", blob, s - 12)[0]
                     if rtlo_seg != expected_seg:
@@ -420,7 +503,7 @@ def solve_overlay_file_offsets(
                 score_sum = 0.0
                 conflicts: list[dict[str, Any]] = []
                 for idx_t, tgt in enumerate(targets):
-                    ok, sc, kind = is_16bit_prologue(blob, s + tgt)
+                    ok, sc, _kind = is_16bit_prologue(blob, s + tgt)
                     if ok:
                         agreed += 1
                         score_sum += sc + (0.01 if idx_t == 0 else 0.0)
@@ -435,14 +518,13 @@ def solve_overlay_file_offsets(
                         )
                 if agreed == 0:
                     continue
-                if agreed > best_agreed or (agreed == best_agreed and score_sum > best_score):
+                if agreed > best_agreed:
                     best_agreed = agreed
-                    best_score = score_sum
-                    best_candidates = [(agreed, score_sum, src_name, s, conflicts)]
-                elif agreed == best_agreed and abs(score_sum - best_score) < 1e-6:
-                    best_candidates.append((agreed, score_sum, src_name, s, conflicts))
+                    top_tier = [(score_sum, src_name, s, conflicts)]
+                elif agreed == best_agreed:
+                    top_tier.append((score_sum, src_name, s, conflicts))
 
-        if not best_candidates:
+        if not top_tier:
             reports[ovl_id] = OverlaySolveReport(
                 overlay_id=ovl_id,
                 source_file="",
@@ -454,9 +536,72 @@ def solve_overlay_file_offsets(
             )
             continue
 
-        agreed, _sc, src_name, best_s, conflicts = best_candidates[0]
+        # Multi-signal ranking across all top-agreement candidates (breaks 1-target ties cleanly!)
+        # If there are many candidates (e.g. > 24), pre-filter by base score + boundary cleanliness before dump match
+        scored_cands: list[tuple[float, str, int, list[dict[str, Any]], list[str]]] = []
+        for base_sc, src_name, s, conflicts in top_tier:
+            blob = source_blobs[src_name]
+            comp = base_sc
+            reasons: list[str] = [f"prologues={best_agreed}/{total}"]
+
+            # 1. Clean preceding boundary (zero/nop/ret/retf/start)
+            if s == min_starts.get(src_name, 0) or (s > 0 and blob[s - 1] in (0x00, 0x90, 0xCB, 0xC3)):
+                comp += 0.20
+                reasons.append("clean_boundary")
+
+            # 2. Valid 16-bit far epilogue (`pop bp; retf [N]`) within 512B of first target
+            win = blob[s + targets[0] : min(len(blob), s + targets[0] + 512)]
+            if b"\x5D\xCB" in win or b"\x5D\xCA" in win:
+                comp += 0.30
+                reasons.append("valid_retf_epilogue")
+
+            # 3. Outgoing far-call agreement with known thunk addresses
+            if known_thunk_seg_offs:
+                cf_pos = 0
+                cf_hits = 0
+                scan_w = blob[s : min(len(blob), s + 256)]
+                while cf_pos + 5 <= len(scan_w):
+                    cf_i = scan_w.find(b"\x9A", cf_pos)
+                    if cf_i < 0 or cf_i + 5 > len(scan_w):
+                        break
+                    c_off, c_seg = struct.unpack_from("<HH", scan_w, cf_i + 1)
+                    if (c_seg, c_off) in known_thunk_seg_offs:
+                        cf_hits += 1
+                    cf_pos = cf_i + 1
+                if cf_hits > 0:
+                    comp += 1.50 * min(cf_hits, 2)
+                    reasons.append(f"thunk_call_agreement({cf_hits})")
+
+            # 4. Monotone file-order bonus relative to previously solved overlay in same file
+            prev_s = prev_solved_by_src.get(src_name)
+            if prev_s is not None and s > prev_s:
+                comp += 0.25
+                if s - prev_s <= 0x10000:
+                    comp += 0.15
+                reasons.append("monotone_layout_order")
+
+            # 5. Dump ground-truth match bonus (cached by (src_name, s) so 100+ overlays never re-scan dumps!)
+            if dump_blobs and (len(top_tier) > 1 or total == 1):
+                ckey = (src_name, s)
+                if ckey not in dump_match_cache:
+                    dump_match_cache[ckey] = _quick_dump_match_score(
+                        blob[s : min(len(blob), s + 256)], dump_blobs
+                    )
+                dm_sc = dump_match_cache[ckey]
+                if dm_sc >= 0.85:
+                    comp += 2.50 * dm_sc
+                    reasons.append(f"dump_ground_truth({dm_sc:.2f})")
+
+            scored_cands.append((comp, src_name, s, conflicts, reasons))
+
+        scored_cands.sort(key=lambda item: (-item[0], item[2]))
+        best_comp, src_name, best_s, conflicts, _best_reasons = scored_cands[0]
         claimed_starts.add((src_name, best_s))
-        ambig = [c[3] for c in best_candidates[1:] if c[2] == src_name]
+        prev_solved_by_src[src_name] = best_s
+
+        # Identify true remaining ties (equal composite score to #1)
+        near_ties = [c for c in scored_cands[1:] if abs(c[0] - best_comp) < 1e-6]
+        ambig = [c[2] for c in near_ties if c[1] == src_name]
         if ambig:
             conflicts = list(conflicts) + [
                 {
@@ -465,15 +610,41 @@ def solve_overlay_file_offsets(
                 }
             ]
 
+        if total > 1:
+            conf = (best_agreed / total) * (1.0 / (1 + len(ambig)) if ambig else 1.0)
+        else:
+            if len(scored_cands) == 1:
+                conf = 0.95
+            else:
+                margin = best_comp - scored_cands[1][0]
+                if margin >= 0.25:
+                    conf = min(0.99, 0.65 + 0.20 * min(1.7, margin))
+                elif ambig:
+                    conf = round(1.0 / (1 + len(ambig)), 4)
+                else:
+                    conf = 0.55
+
+        ranked_out = [
+            {
+                "source_file": c[1],
+                "file_offset": f"0x{c[2]:X}",
+                "agreed": best_agreed,
+                "composite_score": round(c[0], 3),
+                "reasons": c[4],
+            }
+            for c in scored_cands[:5]
+        ]
+
         reports[ovl_id] = OverlaySolveReport(
             overlay_id=ovl_id,
             source_file=src_name,
             solved_file_offset=best_s,
-            agreed_count=agreed,
+            agreed_count=best_agreed,
             total_targets=total,
-            confidence=(agreed / total) if total else 0.0,
+            confidence=conf,
             conflicts=conflicts,
             ambiguous_candidates=ambig,
+            ranked_candidates=ranked_out,
         )
 
     return reports
@@ -517,9 +688,14 @@ def extract_solved_overlays(
                 # Stop before any RTLO overlay header so we never swallow a subsequent unreferenced overlay
                 rtlo_pos = blob.find(b"RTLO", start + 16, next_start)
                 capped_next = rtlo_pos if rtlo_pos > start else next_start
+                max_ep = max(entries_by_ovl.get(rep.overlay_id, [0]))
+                # Stop before a large zero gap (>= 64 zero bytes) after the last known thunk entry point
+                # so trailing raw unreferenced overlays (e.g. FORM I/J after last thunked overlay) stay distinct!
+                zero_gap = blob.find(b"\x00" * 64, start + max_ep + 16, capped_next)
+                if zero_gap > start + max_ep + 16:
+                    capped_next = zero_gap
                 # Trim trailing zero padding at the end of the slice while keeping all functions intact
                 raw_end = min(capped_next, start + 0x10000)
-                max_ep = max(entries_by_ovl.get(rep.overlay_id, [0]))
                 end = raw_end
                 while end > start + max_ep + 16 and blob[end - 1] == 0:
                     end -= 1
@@ -575,14 +751,17 @@ def discover_unreferenced_overlays(
     *,
     min_start_by_source: dict[str, int] | None = None,
     default_runtime_seg: int = 0x6000,
+    dump_blobs: list[tuple[str, bytes, set[int]]] | None = None,
 ) -> list[OverlayDescriptor]:
     """Discover overlays in `.EXE`/`.RTL` files that the thunk table NEVER references.
 
-    Handles both:
+    Handles:
     1. Contiguous RTLink `RTLO` overlay headers (`magic='RTLO', runtime_seg, code_size, reloc_count`)
-       with optional trailing relocation tables (e.g. form-handler blocks after the last thunked overlay).
-    2. Raw uncovered contiguous 16-bit prologue blocks (paragraph-aligned, containing `retf`) after the
-       last known overlay when no explicit header is present.
+       with optional trailing relocation tables.
+    2. Chained DOS `MZ` overlay headers inside uncovered trailing regions.
+    3. Raw uncovered contiguous 16-bit prologue + `retf` boundary blocks (NO `RTLO` header required!),
+       using dump-diff against supplied 1 MB memory dumps (`discovery_method='dump_diff'`) to pin exact
+       runtime segments when resident, or raw boundary scan (`discovery_method='raw_scan'`) otherwise.
     """
     min_starts = min_start_by_source or {}
     next_id = max((o.overlay_id for o in known_overlays), default=0) + 1
@@ -601,7 +780,50 @@ def discover_unreferenced_overlays(
                 return True
         return False
 
+    def _match_block_in_dumps(code: bytes) -> tuple[int | None, float, str | None]:
+        """Search supplied 1 MB dumps for a paragraph-aligned match to `code`, skipping reserved segments."""
+        if not dump_blobs or len(code) < 8:
+            return None, 0.0, None
+        anchors = _extract_overlay_anchors(code, [], max_anchors=8)
+        if not anchors:
+            return None, 0.0, None
+        eff_len = len(code)
+        while eff_len > 16 and code[eff_len - 1] == 0:
+            eff_len -= 1
+        trimmed = code[:eff_len]
+        best_seg: int | None = None
+        best_sc = 0.0
+        best_did: str | None = None
+        for did, db, excluded_segs in dump_blobs:
+            dlen = len(db)
+            tried: set[int] = set()
+            for a_off, a_bytes in anchors:
+                pos = 0
+                hits = 0
+                while hits < 24:
+                    h = db.find(a_bytes, pos)
+                    if h < 0:
+                        break
+                    base_phys = h - a_off
+                    if base_phys >= 0 and (base_phys & 0xF) == 0:
+                        seg = base_phys >> 4
+                        if 0 < seg <= 0xFFFF and seg not in excluded_segs and seg not in tried:
+                            tried.add(seg)
+                            avail = min(eff_len, dlen - base_phys)
+                            if avail >= 8:
+                                sc = _masked_overlay_similarity(trimmed[:avail], db[base_phys : base_phys + avail], [])
+                                if sc > best_sc:
+                                    best_sc = sc
+                                    best_seg = seg
+                                    best_did = did
+                    pos = h + 1
+                    hits += 1
+        if best_seg is not None and best_sc >= 0.80:
+            return best_seg, best_sc, best_did
+        return None, best_sc, None
+
     discovered: list[OverlayDescriptor] = []
+    fallback_seg_idx = 0
 
     for src_name, blob in source_blobs.items():
         min_s = min_starts.get(src_name, 0)
@@ -622,7 +844,6 @@ def discover_unreferenced_overlays(
             code_end = code_start + code_size
             if 0 < code_size <= 0x10000 and code_end <= n and not _is_covered(src_name, code_start, code_end):
                 code = blob[code_start:code_end]
-                # Check for optional relocation table right after padded or unpadded code
                 padded_end = code_start + ((code_size + 15) // 16) * 16
                 relocs: list[RelocationEntry] = []
                 span_end = padded_end if padded_end <= n else code_end
@@ -636,9 +857,7 @@ def discover_unreferenced_overlays(
                 elif padded_end + 2 <= n and struct.unpack_from("<H", blob, padded_end)[0] == 0:
                     span_end = padded_end + 2
 
-                entries = _scan_prologues_in_code(code)
-                if not entries:
-                    entries = [0]
+                entries = _scan_prologues_in_code(code) or [0]
                 ovl = OverlayDescriptor(
                     overlay_id=next_id,
                     name=f"ovl{next_id}_unreferenced_{Path(src_name).stem}",
@@ -653,6 +872,7 @@ def discover_unreferenced_overlays(
                     metadata={
                         "unreferenced_by_thunk_table": True,
                         "discovery_method": "rtlo_header",
+                        "confidence": 0.95,
                         "header_file_offset": f"0x{idx:X}",
                     },
                 )
@@ -663,43 +883,104 @@ def discover_unreferenced_overlays(
             else:
                 pos = idx + 4
 
-        # Pass 2: Check trailing uncovered region after last known/discovered overlay for raw prologue blocks
-        all_spans = covered_by_src.get(src_name, [])
-        tail_start = max((ce for _cs, ce in all_spans), default=min_s)
-        tail_start = ((tail_start + 15) // 16) * 16
-        while tail_start + 16 <= n:
-            ok, _sc, _kind = is_16bit_prologue(blob, tail_start)
+        # Pass 2: Scan ALL uncovered regions (not just tail!) at 16-byte alignment for raw prologue+retf blocks
+        #         and chained MZ overlay headers!
+        scan_pos = ((min_s + 15) // 16) * 16
+        while scan_pos + 16 <= n:
+            if _is_covered(src_name, scan_pos, scan_pos + 16):
+                # Jump past the covering span
+                jump_to = max(
+                    (ce for cs, ce in covered_by_src.get(src_name, []) if cs <= scan_pos < ce),
+                    default=scan_pos + 16,
+                )
+                scan_pos = ((jump_to + 15) // 16) * 16
+                continue
+
+            # Check chained MZ overlay header
+            if blob[scan_pos : scan_pos + 2] in (b"MZ", b"ZM") and scan_pos + 28 <= n:
+                try:
+                    hdr = parse_mz_header(blob[scan_pos:])
+                    if hdr.header_size >= 32 and hdr.image_end_offset > hdr.header_size and scan_pos + hdr.image_end_offset <= n:
+                        code = blob[scan_pos + hdr.header_size : scan_pos + hdr.image_end_offset]
+                        relocs = parse_relocations(blob[scan_pos:], hdr)
+                        entries = _scan_prologues_in_code(code) or [hdr.initial_ip]
+                        d_seg, d_sc, d_id = _match_block_in_dumps(code)
+                        r_seg = d_seg if d_seg is not None else (hdr.initial_cs or (default_runtime_seg + fallback_seg_idx * 0x100))
+                        fallback_seg_idx += 1
+                        ovl = OverlayDescriptor(
+                            overlay_id=next_id,
+                            name=f"ovl{next_id}_mz_ovl_{Path(src_name).stem}",
+                            pool_id=0,
+                            runtime_segment=r_seg,
+                            file_offset=scan_pos + hdr.header_size,
+                            size=len(code),
+                            code=code,
+                            relocations=relocs,
+                            entry_points=entries,
+                            source_file=src_name,
+                            metadata={
+                                "unreferenced_by_thunk_table": True,
+                                "discovery_method": "dump_diff" if d_seg is not None else "mz_overlay",
+                                "confidence": round(d_sc, 4) if d_seg is not None else 0.85,
+                                "matched_dump_id": d_id,
+                            },
+                        )
+                        discovered.append(ovl)
+                        covered_by_src.setdefault(src_name, []).append((scan_pos, scan_pos + hdr.image_end_offset))
+                        next_id += 1
+                        scan_pos = ((scan_pos + hdr.image_end_offset + 15) // 16) * 16
+                        continue
+                except ValueError:
+                    pass
+
+            ok, _sc, _kind = is_16bit_prologue(blob, scan_pos)
             if ok:
-                # Slice until trailing zero padding (>= 16 zero bytes) or EOF
-                blk_end = min(n, tail_start + 0x10000)
-                zero_run = blob.find(b"\x00" * 16, tail_start + 8, blk_end)
-                if zero_run > tail_start:
+                # Bound block by next covered span, next RTLO/MZ header, or >= 64-byte zero gap
+                next_cov = min(
+                    (cs for cs, _ce in covered_by_src.get(src_name, []) if cs > scan_pos),
+                    default=n,
+                )
+                blk_end = min(next_cov, scan_pos + 0x10000)
+                zero_run = blob.find(b"\x00" * 64, scan_pos + 8, blk_end)
+                if zero_run > scan_pos:
                     blk_end = zero_run
-                code = blob[tail_start:blk_end].rstrip(b"\x00")
+                code = blob[scan_pos:blk_end].rstrip(b"\x00")
                 if len(code) >= 8 and (0xCB in code or 0xCA in code):
-                    entries = _scan_prologues_in_code(code)
+                    entries = _scan_prologues_in_code(code) or [0]
+                    d_seg, d_sc, d_id = _match_block_in_dumps(code)
+                    if d_seg is not None:
+                        r_seg = d_seg
+                        method = "dump_diff"
+                        conf = round(d_sc, 4)
+                    else:
+                        r_seg = default_runtime_seg + fallback_seg_idx * 0x100
+                        fallback_seg_idx += 1
+                        method = "raw_scan"
+                        conf = 0.70 if len(entries) >= 2 else 0.55
                     ovl = OverlayDescriptor(
                         overlay_id=next_id,
                         name=f"ovl{next_id}_unreferenced_{Path(src_name).stem}",
                         pool_id=0,
-                        runtime_segment=default_runtime_seg,
-                        file_offset=tail_start,
+                        runtime_segment=r_seg,
+                        file_offset=scan_pos,
                         size=len(code),
                         code=code,
                         relocations=[],
-                        entry_points=entries or [0],
+                        entry_points=entries,
                         source_file=src_name,
                         metadata={
                             "unreferenced_by_thunk_table": True,
-                            "discovery_method": "contiguous_prologue_scan",
+                            "discovery_method": method,
+                            "confidence": conf,
+                            "matched_dump_id": d_id,
                         },
                     )
                     discovered.append(ovl)
-                    covered_by_src.setdefault(src_name, []).append((tail_start, tail_start + len(code)))
+                    covered_by_src.setdefault(src_name, []).append((scan_pos, scan_pos + len(code)))
                     next_id += 1
-                    tail_start = ((tail_start + len(code) + 15) // 16) * 16
+                    scan_pos = ((scan_pos + len(code) + 15) // 16) * 16
                     continue
-            tail_start += 16
+            scan_pos += 16
 
     return discovered
 
@@ -752,23 +1033,96 @@ def apply_overlay_relocations(
 # Phase 1.5: Multi-Dump Resident Overlay Identification
 # ---------------------------------------------------------------------------
 
+def _extract_overlay_anchors(
+    code: bytes,
+    relocs: list[RelocationEntry],
+    *,
+    max_anchors: int = 10,
+) -> list[tuple[int, bytes]]:
+    """Select distinctive 4-byte anchors inside `code` (skipping zeros, prologues, x87 INTs, reloc words)."""
+    n = len(code)
+    if n < 4:
+        return []
+    reloc_bytes: set[int] = set()
+    for r in relocs:
+        lin = r.linear_offset()
+        reloc_bytes.add(lin)
+        reloc_bytes.add(lin + 1)
+
+    common_4b = {
+        b"\x00\x00\x00\x00",
+        b"\x90\x90\x90\x90",
+        b"\x55\x8B\xEC\x83",
+        b"\x55\x89\xE5\x83",
+        b"\x55\x8B\xEC\x81",
+        b"\x55\x89\xE5\x81",
+    }
+
+    # Find all valid candidate anchor offsets across the non-zero span
+    eff_len = n
+    while eff_len > 16 and code[eff_len - 1] == 0:
+        eff_len -= 1
+
+    valid_offs: list[int] = []
+    pos = 0
+    while pos + 4 <= eff_len:
+        chunk = code[pos : pos + 4]
+        if (
+            chunk not in common_4b
+            and not all(b == 0 for b in chunk)
+            and not all(b == 0x90 for b in chunk)
+            and b"\xCD" not in chunk
+            and b"\x9A" not in chunk
+            and b"\xEA" not in chunk
+            and not any((pos + k) in reloc_bytes for k in range(4))
+            and len(set(chunk)) >= 3
+        ):
+            valid_offs.append(pos)
+            pos += 4
+        else:
+            pos += 1
+
+    if not valid_offs:
+        # Fallback: relax uniqueness filter for very short overlays
+        for p in range(0, max(0, eff_len - 3), 4):
+            chunk = code[p : p + 4]
+            if any(b != 0 for b in chunk) and b"\xCD" not in chunk:
+                valid_offs.append(p)
+
+    if len(valid_offs) <= max_anchors:
+        return [(o, code[o : o + 4]) for o in valid_offs]
+
+    # Sample evenly across the entire overlay body so mutated regions never eliminate all anchors
+    step = len(valid_offs) / max_anchors
+    chosen = [valid_offs[int(i * step)] for i in range(max_anchors)]
+    return [(o, code[o : o + 4]) for o in chosen]
+
+
 def identify_dump_residents(
     dump_bytes: bytes,
     dump_id: str,
     overlays: list[OverlayDescriptor],
-    candidate_segments: list[int],
+    candidate_segments: list[int] | None = None,
     *,
+    seeded_segments: list[int] | None = None,
+    forced_assignments: dict[int, int] | None = None,
     cs: int = 0x1000,
     ds: int = 0x2000,
     ss: int = 0x5000,
     dump_path: str = "",
-    min_match_ratio: float = 0.75,
+    min_match_ratio: float = 0.85,
+    seeded_min_match_ratio: float = 0.70,
+    scan_full_dump: bool = True,
 ) -> DumpMapping:
-    """Identify which overlay is resident at each candidate segment in a 1 MiB DOSBox-X memory dump.
+    """Identify which overlay is resident at each paragraph-aligned segment across the ENTIRE 1 MiB dump.
 
-    Masks out explicit & unannotated segment relocation fixups as well as MS x87 patched FPU bytes
-    (`CD 34..3D` on disk vs `9B/90 D8..DF` in RAM), and records per-overlay match scores for every
-    inspected segment so callers can inspect near-matches and verify forced segments.
+    - Uses fast 4-byte non-x87/non-reloc anchors to locate every paragraph-aligned candidate segment
+      across the whole 1 MiB dump (not just pre-guessed segments).
+    - Compares with explicit & unannotated relocation masking + x87 patch masking.
+    - Reports the best match, runner-up segment/score, and per-overlay scores for EVERY overlay
+      (including unmatched ones).
+    - `--overlay-seg` (`seeded_segments` / `forced_assignments`) seeds a segment with a relaxed
+      match floor (`seeded_min_match_ratio`) or hard-pins `seg -> overlay_id`.
     """
     mapping = DumpMapping(
         dump_id=dump_id,
@@ -778,37 +1132,139 @@ def identify_dump_residents(
         ss=ss,
     )
 
-    for seg in sorted(set(candidate_segments)):
-        phys = (seg & 0xFFFF) << 4
-        if phys >= len(dump_bytes):
+    seeded_set = {s & 0xFFFF for s in (seeded_segments or [])}
+    forced_map = {s & 0xFFFF: int(oid) for s, oid in (forced_assignments or {}).items()}
+    base_cands = {s & 0xFFFF for s in (candidate_segments or [])} | seeded_set | set(forced_map.keys())
+    dump_len = len(dump_bytes)
+
+    # Track per-overlay candidate scores: ovl_id -> {seg: ratio}
+    ovl_seg_scores: dict[int, dict[int, float]] = {}
+    all_inspected_segs: set[int] = set(base_cands)
+
+    for ovl in overlays:
+        if not ovl.code:
+            ovl_seg_scores[ovl.overlay_id] = {}
             continue
 
-        best_ovl: int | None = None
-        best_ratio = 0.0
-        seg_scores: dict[int, float] = {}
+        eff_len = len(ovl.code)
+        while eff_len > 16 and ovl.code[eff_len - 1] == 0:
+            eff_len -= 1
+        file_slice = ovl.code[:eff_len]
 
-        for ovl in overlays:
-            if not ovl.code:
+        ovl_cands: set[int] = set(base_cands)
+        if scan_full_dump and dump_len >= 16:
+            anchors = _extract_overlay_anchors(file_slice, ovl.relocations, max_anchors=10)
+            for a_off, a_bytes in anchors:
+                pos = 0
+                hits = 0
+                while hits < 48:
+                    h = dump_bytes.find(a_bytes, pos)
+                    if h < 0:
+                        break
+                    base_phys = h - a_off
+                    if base_phys >= 0 and (base_phys & 0xF) == 0:
+                        cand_seg = base_phys >> 4
+                        if 0 < cand_seg <= 0xFFFF:
+                            ovl_cands.add(cand_seg)
+                    pos = h + 1
+                    hits += 1
+
+        seg_map: dict[int, float] = {}
+        for seg in sorted(ovl_cands):
+            phys = seg << 4
+            if phys >= dump_len:
                 continue
-            # Compare up to the available dump window (trimming trailing zero padding in file image)
-            eff_len = len(ovl.code)
-            while eff_len > 16 and ovl.code[eff_len - 1] == 0:
-                eff_len -= 1
-            avail = min(eff_len, len(dump_bytes) - phys)
+            avail = min(eff_len, dump_len - phys)
             if avail <= 0:
                 continue
             ram_slice = dump_bytes[phys : phys + avail]
-            ratio = _masked_overlay_similarity(ovl.code[:avail], ram_slice, ovl.relocations)
-            seg_scores[ovl.overlay_id] = ratio
-            if ratio > best_ratio:
-                best_ratio = ratio
-                best_ovl = ovl.overlay_id
+            ratio = _masked_overlay_similarity(file_slice[:avail], ram_slice, ovl.relocations)
+            seg_map[seg] = ratio
+            mapping.per_overlay_scores.setdefault(seg, {})[ovl.overlay_id] = ratio
+            all_inspected_segs.add(seg)
 
-        if seg_scores:
-            mapping.per_overlay_scores[seg] = seg_scores
-        if best_ovl is not None and best_ratio >= min_match_ratio:
-            mapping.resident_overlays[seg] = best_ovl
-            mapping.match_scores[seg] = best_ratio
+        ovl_seg_scores[ovl.overlay_id] = seg_map
+
+    # Ensure every base/seeded/matched segment has scores recorded for every overlay (for clean comparison)
+    for seg in sorted(base_cands):
+        phys = seg << 4
+        if phys >= dump_len:
+            continue
+        for ovl in overlays:
+            if not ovl.code or ovl.overlay_id in mapping.per_overlay_scores.get(seg, {}):
+                continue
+            eff_len = len(ovl.code)
+            while eff_len > 16 and ovl.code[eff_len - 1] == 0:
+                eff_len -= 1
+            avail = min(eff_len, dump_len - phys)
+            if avail <= 0:
+                continue
+            ratio = _masked_overlay_similarity(ovl.code[:avail], dump_bytes[phys : phys + avail], ovl.relocations)
+            mapping.per_overlay_scores.setdefault(seg, {})[ovl.overlay_id] = ratio
+            ovl_seg_scores.setdefault(ovl.overlay_id, {})[seg] = ratio
+
+    # Assign overlays to segments:
+    # 1. Explicit hard-pinned `--overlay-seg SEG=OVL` assignments first
+    assigned_segs: set[int] = set()
+    assigned_ovls: dict[int, tuple[int, float, bool]] = {}  # ovl_id -> (seg, score, forced_or_seeded)
+    for seg, ovl_id in forced_map.items():
+        sc = ovl_seg_scores.get(ovl_id, {}).get(seg, 0.0)
+        mapping.resident_overlays[seg] = ovl_id
+        mapping.match_scores[seg] = sc
+        assigned_segs.add(seg)
+        assigned_ovls[ovl_id] = (seg, sc, True)
+
+    # 2. Best greedy match across all (ovl_id, seg) candidates meeting threshold (85% auto, 70% if --overlay-seg seeded)
+    proposals: list[tuple[float, int, int, int, bool]] = []  # (score, seeded_priority, seg, ovl_id, is_seeded)
+    for ovl in overlays:
+        if ovl.overlay_id in assigned_ovls:
+            continue
+        for seg, ratio in ovl_seg_scores.get(ovl.overlay_id, {}).items():
+            if seg in assigned_segs:
+                continue
+            is_seeded = seg in seeded_set
+            thresh = seeded_min_match_ratio if is_seeded else min_match_ratio
+            if ratio >= thresh:
+                proposals.append((ratio, 1 if is_seeded else 0, seg, ovl.overlay_id, is_seeded))
+
+    proposals.sort(key=lambda x: (-x[0], -x[1], x[2], x[3]))
+    for ratio, _sp, seg, ovl_id, is_seeded in proposals:
+        if seg in assigned_segs or ovl_id in assigned_ovls:
+            continue
+        mapping.resident_overlays[seg] = ovl_id
+        mapping.match_scores[seg] = ratio
+        assigned_segs.add(seg)
+        assigned_ovls[ovl_id] = (seg, ratio, is_seeded)
+
+    # 3. Build complete per-overlay residency report (matched + unmatched, with runner-up!)
+    for ovl in overlays:
+        oid = ovl.overlay_id
+        scores_by_seg = ovl_seg_scores.get(oid, {})
+        ranked = sorted(scores_by_seg.items(), key=lambda kv: (-kv[1], kv[0]))
+        if oid in assigned_ovls:
+            m_seg, m_sc, was_seeded = assigned_ovls[oid]
+            runners = [(s, sc) for s, sc in ranked if s != m_seg]
+            ru_seg, ru_sc = runners[0] if runners else (None, 0.0)
+            mapping.overlay_residency_report[oid] = {
+                "matched": True,
+                "segment": f"0x{m_seg:04X}",
+                "score": round(m_sc, 4),
+                "runner_up_segment": f"0x{ru_seg:04X}" if ru_seg is not None else None,
+                "runner_up_score": round(ru_sc, 4),
+                "forced_or_seeded": was_seeded,
+            }
+        else:
+            best_seg, best_sc = ranked[0] if ranked else (None, 0.0)
+            ru_seg, ru_sc = ranked[1] if len(ranked) >= 2 else (None, 0.0)
+            mapping.overlay_residency_report[oid] = {
+                "matched": False,
+                "segment": None,
+                "best_candidate_segment": f"0x{best_seg:04X}" if best_seg is not None else None,
+                "score": round(best_sc, 4),
+                "runner_up_segment": f"0x{ru_seg:04X}" if ru_seg is not None else None,
+                "runner_up_score": round(ru_sc, 4),
+                "forced_or_seeded": False,
+            }
 
     return mapping
 

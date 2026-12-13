@@ -83,6 +83,7 @@ def build_manifest_from_dumps(
     rtl_paths: list[str | Path] | None = None,
     out_dir: str | Path,
     candidate_overlay_segments: list[int] | None = None,
+    forced_overlay_assignments: dict[int, int] | None = None,
     reloc_spec_path: str | Path | None = None,
     symbols_path: str | Path | None = None,
     trace_file: str | Path | None = None,
@@ -210,12 +211,19 @@ def build_manifest_from_dumps(
                 if "code_size" in entry:
                     explicit_sizes[ovl_id] = int(str(entry["code_size"]), 0)
 
-    # Solve every overlay's raw file offset by aligning thunk targets to 16-bit function prologues!
+    # Pre-read all dump bytes once so solver, dump-diff discovery, and residency matcher reuse them
+    loaded_dumps: list[tuple[DumpSpec, bytes]] = [(primary, dump0_bytes)]
+    for ds in dumps[1:]:
+        loaded_dumps.append((ds, ds.path.read_bytes()))
+    raw_dump_blobs = [db for _ds, db in loaded_dumps]
+
+    # Solve every thunk-referenced overlay's raw file offset (using dump ground truth for 1-target disambiguation!)
     solve_reports = solve_overlay_file_offsets(
         source_blobs,
         thunks,
         align=16,
         min_start_by_source=min_starts,
+        dump_blobs=raw_dump_blobs,
     )
     overlays = extract_solved_overlays(
         source_blobs,
@@ -224,11 +232,21 @@ def build_manifest_from_dumps(
         reloc_tables=reloc_tables,
         explicit_sizes=explicit_sizes,
     )
-    # Also discover overlays never referenced by the thunk table (e.g. contiguous form handlers after last thunked overlay)
+    for ovl in overlays:
+        ovl.metadata.setdefault("discovery_method", "thunk")
+        if ovl.solve_report is not None:
+            ovl.metadata.setdefault("confidence", round(ovl.solve_report.confidence, 4))
+
+    # Also discover overlays never referenced by the thunk table (RTLO, MZ, dump-diff, or raw prologue/retf scan!)
+    dump_meta_tuples = [
+        (ds.dump_id, db, {ds.cs, ds.ds, ds.ss})
+        for ds, db in loaded_dumps
+    ]
     unreferenced_ovls = discover_unreferenced_overlays(
         source_blobs,
         overlays,
         min_start_by_source=min_starts,
+        dump_blobs=dump_meta_tuples,
     )
     if unreferenced_ovls:
         overlays.extend(unreferenced_ovls)
@@ -244,19 +262,23 @@ def build_manifest_from_dumps(
     if not cand_segs:
         cand_segs.add(0x3000)
 
-    # Identify which overlay is resident at each segment in EACH dump independently
+    # Identify which overlay is resident across the ENTIRE 1 MB dump (paragraph-aligned) for EACH dump!
+    # Any explicitly supplied `--overlay-seg` values seed/force candidate segments with relaxed threshold.
+    seeded_segs = list(candidate_overlay_segments or [])
     dump_mappings = []
-    for ds in dumps:
-        d_bytes = ds.path.read_bytes()
+    for ds, d_bytes in loaded_dumps:
         dm = identify_dump_residents(
             d_bytes,
             ds.dump_id,
             overlays,
             sorted(cand_segs),
+            seeded_segments=seeded_segs,
+            forced_assignments=forced_overlay_assignments,
             cs=ds.cs,
             ds=ds.ds,
             ss=ds.ss,
             dump_path=str(ds.path),
+            scan_full_dump=True,
         )
         dump_mappings.append(dm)
 
@@ -348,3 +370,252 @@ def build_manifest_from_dumps(
         "solve_reports": {str(k): v.to_dict() for k, v in solve_reports.items()},
         "dumps": [dm.to_dict() for dm in dump_mappings],
     }
+
+
+def render_overlay_map_markdown(result: dict[str, Any]) -> str:
+    """Render a `map-overlays` result dict into an auditable Markdown report."""
+    lines = [
+        f"# Overlay Map Report: `{result['source_name']}`",
+        "",
+        f"- **Source EXE:** `{result['source_exe']}`",
+        f"- **Packer status:** `{result['packer_status']}` ({result.get('packer_detected') or 'none'})",
+        f"- **Thunks detected:** `{result['thunks_detected']}` across `{len(result.get('thunk_tables', []))}` table(s)",
+        f"- **Dumps analyzed:** `{len(result.get('dumps', []))}`",
+        f"- **Total overlays mapped:** `{len(result.get('overlays', []))}`",
+        "",
+        "## Unified Overlay Table",
+        "",
+        "| Overlay | Source | File Offset | Size | Resident Segments | Match Score | Runner-Up | Discovery | Confidence |",
+        "| :---: | :--- | :--- | :---: | :--- | :---: | :--- | :--- | :---: |",
+    ]
+    for o in result.get("overlays", []):
+        res_segs = o.get("resident_segments", {})
+        seg_str = ", ".join(f"{k}:{v or '-'}" for k, v in res_segs.items()) if res_segs else "-"
+        sc_str = f"{o['match_score']:.4f}" if o.get("match_score") is not None else "-"
+        ru_seg = o.get("runner_up_segment")
+        ru_sc = o.get("runner_up_score", 0.0)
+        ru_str = f"{ru_seg} ({ru_sc:.4f})" if ru_seg else f"{ru_sc:.4f}"
+        lines.append(
+            f"| `ovl{o['overlay_id']}` | `{o['source_file']}` | `{o['file_offset']}` | `{o['size']}B` | "
+            f"`{seg_str}` | `{sc_str}` | `{ru_str}` | `{o['discovery_method']}` | `{o['confidence']:.4f}` |"
+        )
+    if result.get("thunk_tables"):
+        lines.extend(["", "## Detected Thunk Tables", ""])
+        for tbl in result["thunk_tables"]:
+            lines.append(
+                f"- `{tbl['source']}` @ `{tbl['segment']}:{tbl['offset']}` (phys `{tbl['phys_addr']}`): "
+                f"**{tbl['entry_count']} entries** (`{tbl['pattern_name']}`, manager `{tbl['manager_offset']}`)"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def map_overlays(
+    exe_path: str | Path,
+    *,
+    rtl_paths: list[str | Path] | None = None,
+    dumps: list[DumpSpec] | None = None,
+    candidate_overlay_segments: list[int] | None = None,
+    forced_overlay_assignments: dict[int, int] | None = None,
+    reloc_spec_path: str | Path | None = None,
+    out_md: str | Path | None = None,
+) -> dict[str, Any]:
+    """Map every overlay in an EXE/RTL (with zero or more 1 MB dumps) into one unified machine-readable table."""
+    exe_p = Path(exe_path)
+    exe_raw = exe_p.read_bytes()
+    mz_hdr = parse_mz_header(exe_raw)
+    packer = detect_known_packer_signature(exe_raw, mz_hdr)
+
+    source_blobs: dict[str, bytes] = {exe_p.name: exe_raw}
+    min_starts: dict[str, int] = {exe_p.name: mz_hdr.image_end_offset}
+
+    resolved_rtl_paths: list[Path] = [Path(p) for p in (rtl_paths or [])]
+    if not resolved_rtl_paths:
+        seen_r: set[Path] = set()
+        for cand in sorted(exe_p.parent.glob("*.rtl")) + sorted(exe_p.parent.glob("*.RTL")):
+            rc = cand.resolve()
+            if rc not in seen_r:
+                seen_r.add(rc)
+                resolved_rtl_paths.append(cand)
+    for rp in resolved_rtl_paths:
+        source_blobs[rp.name] = rp.read_bytes()
+        min_starts[rp.name] = 0
+
+    loaded_dumps: list[tuple[DumpSpec, bytes]] = []
+    for ds in dumps or []:
+        loaded_dumps.append((ds, ds.path.read_bytes()))
+    raw_dump_blobs = [db for _ds, db in loaded_dumps]
+
+    # Scan dumps (if provided) and raw EXE/RTL files for E8/EA/idx thunk tables
+    thunk_tables = []
+    if loaded_dumps:
+        p0, db0 = loaded_dumps[0]
+        res_sz = p0.resident_size or (min((p0.ds - p0.cs) << 4, 0x10000) if p0.ds > p0.cs else 0x8000)
+        thunk_tables.extend(
+            scan_linear_for_thunk_tables(
+                db0,
+                source_label=p0.dump_id,
+                min_run=3,
+                primary_cs=p0.cs,
+                resident_size=res_sz,
+                is_linear_ram=True,
+            )
+        )
+    if not thunk_tables:
+        for sname, sblob in source_blobs.items():
+            thunk_tables.extend(
+                scan_linear_for_thunk_tables(
+                    sblob,
+                    source_label=sname,
+                    min_run=3,
+                    is_linear_ram=False,
+                    base_segment=0x1000,
+                )
+            )
+    thunks = [t for tbl in thunk_tables for t in tbl.thunks]
+    for idx, t in enumerate(thunks):
+        t.thunk_id = idx
+
+    # Optional relocation sidecar
+    reloc_tables: dict[int, list[RelocationEntry]] = {}
+    explicit_sizes: dict[int, int] = {}
+    rel_src = Path(reloc_spec_path) if reloc_spec_path else exe_p.with_suffix(".relocs.json")
+    if rel_src.exists():
+        raw_rel = json.loads(rel_src.read_text(encoding="utf-8"))
+        for k, entry in raw_rel.items():
+            ovl_id = int(k)
+            if isinstance(entry, dict) and "reloc_file_offset" in entry:
+                src_name = entry.get("source_file", exe_p.name)
+                reloc_tables[ovl_id] = parse_overlay_reloc_table(
+                    source_blobs[src_name], int(str(entry["reloc_file_offset"]), 0)
+                )
+                if "code_size" in entry:
+                    explicit_sizes[ovl_id] = int(str(entry["code_size"]), 0)
+            elif isinstance(entry, dict) and "relocations" in entry:
+                reloc_tables[ovl_id] = [
+                    RelocationEntry(offset=int(str(r["offset"]), 0), segment=int(str(r.get("segment", 0)), 0))
+                    for r in entry["relocations"]
+                ]
+                if "code_size" in entry:
+                    explicit_sizes[ovl_id] = int(str(entry["code_size"]), 0)
+
+    solve_reports = (
+        solve_overlay_file_offsets(
+            source_blobs,
+            thunks,
+            align=16,
+            min_start_by_source=min_starts,
+            dump_blobs=raw_dump_blobs or None,
+        )
+        if thunks
+        else {}
+    )
+    overlays = (
+        extract_solved_overlays(
+            source_blobs,
+            solve_reports,
+            thunks,
+            reloc_tables=reloc_tables,
+            explicit_sizes=explicit_sizes,
+        )
+        if solve_reports
+        else []
+    )
+    for ovl in overlays:
+        ovl.metadata.setdefault("discovery_method", "thunk")
+        if ovl.solve_report is not None:
+            ovl.metadata.setdefault("confidence", round(ovl.solve_report.confidence, 4))
+
+    dump_meta_tuples = [(ds.dump_id, db, {ds.cs, ds.ds, ds.ss}) for ds, db in loaded_dumps]
+    unreferenced = discover_unreferenced_overlays(
+        source_blobs,
+        overlays,
+        min_start_by_source=min_starts,
+        dump_blobs=dump_meta_tuples or None,
+    )
+    if unreferenced:
+        overlays.extend(unreferenced)
+        overlays.sort(key=lambda o: o.overlay_id)
+
+    cand_segs = set(candidate_overlay_segments or [])
+    for t in thunks:
+        if t.target_seg is not None:
+            cand_segs.add(t.target_seg)
+    for ovl in overlays:
+        cand_segs.add(ovl.runtime_segment)
+
+    seeded_segs = list(candidate_overlay_segments or [])
+    dump_mappings = []
+    for ds, db in loaded_dumps:
+        dm = identify_dump_residents(
+            db,
+            ds.dump_id,
+            overlays,
+            sorted(cand_segs),
+            seeded_segments=seeded_segs,
+            forced_assignments=forced_overlay_assignments,
+            cs=ds.cs,
+            ds=ds.ds,
+            ss=ds.ss,
+            dump_path=str(ds.path),
+            scan_full_dump=True,
+        )
+        dump_mappings.append(dm)
+
+    # Build unified per-overlay table
+    rows: list[dict[str, Any]] = []
+    for ovl in overlays:
+        res_segs: dict[str, str | None] = {}
+        best_match_sc: float | None = None
+        best_ru_seg: str | None = None
+        best_ru_sc = 0.0
+        for dm in dump_mappings:
+            info = dm.overlay_residency_report.get(ovl.overlay_id, {})
+            res_segs[dm.dump_id] = info.get("segment") if info.get("matched") else None
+            sc = float(info.get("score", 0.0))
+            if best_match_sc is None or sc > best_match_sc:
+                best_match_sc = sc
+                best_ru_seg = info.get("runner_up_segment")
+                best_ru_sc = float(info.get("runner_up_score", 0.0))
+
+        method = str(ovl.metadata.get("discovery_method", "thunk"))
+        conf = float(
+            ovl.metadata.get(
+                "confidence",
+                ovl.solve_report.confidence if ovl.solve_report else 0.5,
+            )
+        )
+        rows.append(
+            {
+                "overlay_id": ovl.overlay_id,
+                "name": ovl.name,
+                "source_file": ovl.source_file,
+                "file_offset": f"0x{ovl.file_offset:X}",
+                "size": ovl.size,
+                "entry_point_count": len(ovl.entry_points),
+                "relocation_count": len(ovl.relocations),
+                "resident_segments": res_segs,
+                "match_score": round(best_match_sc, 4) if best_match_sc is not None else None,
+                "runner_up_segment": best_ru_seg,
+                "runner_up_score": round(best_ru_sc, 4),
+                "discovery_method": method,
+                "confidence": round(conf, 4),
+            }
+        )
+
+    result: dict[str, Any] = {
+        "source_name": exe_p.name,
+        "source_exe": str(exe_p),
+        "packer_detected": packer,
+        "packer_status": "packed_use_dump" if packer else "unpacked",
+        "thunks_detected": len(thunks),
+        "thunk_tables": [tbl.to_dict() for tbl in thunk_tables],
+        "overlay_count": len(rows),
+        "overlays": rows,
+        "dumps": [dm.to_dict() for dm in dump_mappings],
+    }
+    if out_md is not None:
+        md_p = Path(out_md)
+        md_p.parent.mkdir(parents=True, exist_ok=True)
+        md_p.write_text(render_overlay_map_markdown(result), encoding="utf-8")
+        result["markdown_path"] = str(md_p)
+    return result

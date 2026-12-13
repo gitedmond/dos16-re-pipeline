@@ -43,11 +43,78 @@ class FlattenedProgram:
                 if dm.dump_id == dump_id and seg in dm.resident_overlays:
                     ovl_id = dm.resident_overlays[seg]
                     return ovl_id, self.overlay_flat_addr(ovl_id, off)
-        # Fallback if only one dump or unique overlay uses this segment
+        # Check any dump mapping where `seg` is a known resident overlay segment
+        for dm in self.dump_mappings:
+            if seg in dm.resident_overlays:
+                ovl_id = dm.resident_overlays[seg]
+                faddr = self.overlay_flat_addr(ovl_id, off)
+                if faddr is not None:
+                    return ovl_id, faddr
+        # Fallback if unique overlay uses this segment
         matching = [r for r in self.overlay_regions.values() if r.runtime_segment == seg]
         if len(matching) == 1 and 0 <= off < matching[0].size:
             return matching[0].overlay_id, matching[0].flat_base + off
         return None, None
+
+    def resolve_seg_off_to_flat(
+        self,
+        seg: int,
+        off: int,
+        *,
+        dump_id: str | None = None,
+    ) -> tuple[int | None, str]:
+        """Resolve ANY 16-bit `SEG:OFF` (resident, dump-resident overlay, thunk, or data) into `(flat_addr, kind)`."""
+        s = seg & 0xFFFF
+        o = off & 0xFFFF
+
+        # 1. Dump-resident overlay segments (preferring specified dump_id if provided)
+        ordered_dumps = sorted(
+            self.dump_mappings,
+            key=lambda dm: 0 if (dump_id and dm.dump_id == dump_id) else 1,
+        )
+        for dm in ordered_dumps:
+            if s in dm.resident_overlays:
+                ovl_id = dm.resident_overlays[s]
+                faddr = self.overlay_flat_addr(ovl_id, o)
+                if faddr is not None:
+                    return faddr, f"ovl{ovl_id}"
+
+        # 2. Resident code segment
+        if s == self.resident_region.runtime_segment and 0 <= o < self.resident_region.size:
+            return self.resident_region.flat_base + o, "resident"
+
+        # 3. Thunk entry at (seg, off) or physical alias
+        thunk = self.thunk_by_seg_off.get((s, o)) or self.thunk_by_phys.get((s << 4) + o)
+        if thunk is not None and thunk.resolved_flat_addr is not None:
+            return thunk.resolved_flat_addr, "thunk"
+
+        # 4. Overlay region by flatten-time runtime_segment
+        matching_ovls = [r for r in self.overlay_regions.values() if r.runtime_segment == s and 0 <= o < r.size]
+        if len(matching_ovls) == 1:
+            return matching_ovls[0].flat_base + o, matching_ovls[0].region_id
+        if len(matching_ovls) > 1:
+            for r in matching_ovls:
+                ovl_desc = next((ov for ov in self.image.overlays if ov.overlay_id == r.overlay_id), None)
+                if ovl_desc and o in ovl_desc.entry_points:
+                    return r.flat_base + o, r.region_id
+            return matching_ovls[0].flat_base + o, matching_ovls[0].region_id
+
+        # 5. Data segment
+        if s == self.data_region.runtime_segment:
+            return self.data_region.flat_base + o, "data"
+
+        # 6. Physical address alias into any dump-resident overlay (handles shifted segment bases)
+        target_phys = (s << 4) + o
+        for dm in ordered_dumps:
+            for r_seg, ovl_id in dm.resident_overlays.items():
+                reg = self.overlay_regions.get(ovl_id)
+                if reg is None:
+                    continue
+                base_phys = r_seg << 4
+                if base_phys <= target_phys < base_phys + reg.size:
+                    return reg.flat_base + (target_phys - base_phys), f"ovl{ovl_id}"
+
+        return None, "unresolved"
 
     def region_for_flat_addr(self, addr: int) -> FlatRegion | None:
         for reg in self.all_regions:

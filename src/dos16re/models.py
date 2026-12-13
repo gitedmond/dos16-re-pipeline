@@ -102,6 +102,7 @@ class OverlaySolveReport:
     confidence: float
     conflicts: list[dict[str, Any]] = field(default_factory=list)
     ambiguous_candidates: list[int] = field(default_factory=list)
+    ranked_candidates: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -113,6 +114,7 @@ class OverlaySolveReport:
             "confidence": round(self.confidence, 4),
             "conflicts": self.conflicts,
             "ambiguous_candidates": [f"0x{c:X}" for c in self.ambiguous_candidates],
+            "ranked_candidates": self.ranked_candidates,
         }
 
 
@@ -128,6 +130,7 @@ class DumpMapping:
     resident_overlays: dict[int, int] = field(default_factory=dict)  # runtime_seg -> overlay_id
     match_scores: dict[int, float] = field(default_factory=dict)     # runtime_seg -> score
     per_overlay_scores: dict[int, dict[int, float]] = field(default_factory=dict)  # runtime_seg -> {ovl_id: score}
+    overlay_residency_report: dict[int, dict[str, Any]] = field(default_factory=dict)  # ovl_id -> {matched, segment, score, runner_up_segment, runner_up_score}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -141,6 +144,9 @@ class DumpMapping:
             "per_overlay_scores": {
                 f"0x{s:04X}": {str(oid): round(sc, 4) for oid, sc in sorted(om.items())}
                 for s, om in self.per_overlay_scores.items()
+            },
+            "overlay_residency_report": {
+                str(oid): dict(info) for oid, info in sorted(self.overlay_residency_report.items())
             },
         }
 

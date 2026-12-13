@@ -131,6 +131,10 @@ def load_live_dump(
             _parse_int(s): {_parse_int(oid): float(v) for oid, v in om.items()}
             for s, om in dm.get("per_overlay_scores", {}).items()
         }
+        residency_rep = {
+            _parse_int(oid): dict(info)
+            for oid, info in dm.get("overlay_residency_report", {}).items()
+        }
         dumps.append(
             DumpMapping(
                 dump_id=str(dm["dump_id"]),
@@ -141,6 +145,7 @@ def load_live_dump(
                 resident_overlays=res_map,
                 match_scores=score_map,
                 per_overlay_scores=per_ovl_map,
+                overlay_residency_report=residency_rep,
             )
         )
 

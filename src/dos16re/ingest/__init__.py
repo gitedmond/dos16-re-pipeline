@@ -19,7 +19,13 @@ from dos16re.ingest.dump_loader import (
     save_trace_json,
     save_trace_jsonl,
 )
-from dos16re.ingest.manifest_builder import DumpSpec, build_manifest_from_dumps, parse_dump_cli_arg
+from dos16re.ingest.manifest_builder import (
+    DumpSpec,
+    build_manifest_from_dumps,
+    map_overlays,
+    parse_dump_cli_arg,
+    render_overlay_map_markdown,
+)
 from dos16re.ingest.mz import (
     DEFAULT_UNPACKER_REGISTRY,
     UnpackerRegistry,
@@ -68,7 +74,8 @@ def load_target(
     header = parse_mz_header(raw)
     registry = unpacker_registry or DEFAULT_UNPACKER_REGISTRY
     unpacked_raw, packer_name, was_unpacked = registry.try_unpack(raw, header)
-    p_status, p_msg = packer_advice(packer_name, was_unpacked)
+    has_trailing_ovls = len(raw) > header.image_end_offset + 64
+    p_status, p_msg = packer_advice(packer_name, was_unpacked, has_trailing_overlays=has_trailing_ovls)
     if was_unpacked:
         raw = unpacked_raw
         header = parse_mz_header(raw)
@@ -229,6 +236,8 @@ __all__ = [
     "import_dosbox_x_log",
     "DumpSpec",
     "build_manifest_from_dumps",
+    "map_overlays",
+    "render_overlay_map_markdown",
     "parse_dump_cli_arg",
     "CustomThunkPattern",
     "load_custom_thunk_patterns",

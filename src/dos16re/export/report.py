@@ -17,8 +17,23 @@ def _slug(s: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_.-]+", "_", s).strip("_").lower()
 
 
-def _resolve_fn(selector: str, functions: dict[int, FunctionInfo]) -> FunctionInfo:
+def _resolve_fn(selector: str, functions: dict[int, FunctionInfo], program: FlattenedProgram | None = None) -> FunctionInfo:
     s = selector.strip()
+    if ":" in s and program is not None:
+        lhs, rhs = s.split(":", 1)
+        if lhs.strip().upper() != "DS":
+            try:
+                seg = int(lhs.strip(), 16)
+                off = int(rhs.strip(), 16)
+                fa, _ = program.resolve_seg_off_to_flat(seg, off)
+                if fa is not None:
+                    if fa in functions:
+                        return functions[fa]
+                    for fn in functions.values():
+                        if fn.flat_addr <= fa < fn.flat_addr + fn.size:
+                            return fn
+            except ValueError:
+                pass
     try:
         addr = int(s, 16) if s.lower().startswith("0x") else int(s)
         if addr in functions:
@@ -174,20 +189,20 @@ def generate_audit_reports(
 
     if reachable_targets:
         if reachable_from:
-            from_fn = _resolve_fn(reachable_from, functions)
+            from_fn = _resolve_fn(reachable_from, functions, program)
         else:
             ep_flat = program.overlay_flat_addr(None, program.image.entry_point.offset)
             from_fn = functions.get(ep_flat) if ep_flat is not None else next(iter(functions.values()))
             assert from_fn is not None
         for tgt in reachable_targets:
-            tgt_fn = _resolve_fn(tgt, functions)
+            tgt_fn = _resolve_fn(tgt, functions, program)
             res = query_reachable(program, xref_db, functions, tgt_fn.flat_addr, from_fn.flat_addr)
             fname = f"reachable-{_slug(tgt_fn.name)}.md"
             (out / fname).write_text(_render_reachable_md(res, program), encoding="utf-8")
             pages.append({"question": f"reachable {tgt_fn.name} --from {from_fn.name}", "file": fname, "path": str(out / fname)})
 
     for gt in gate_targets or []:
-        tgt_fn = _resolve_fn(gt, functions)
+        tgt_fn = _resolve_fn(gt, functions, program)
         res = query_gate(program, xref_db, functions, tgt_fn.flat_addr, sig_matcher=sig_matcher)
         fname = f"gate-{_slug(tgt_fn.name)}.md"
         (out / fname).write_text(_render_gate_md(res, program), encoding="utf-8")

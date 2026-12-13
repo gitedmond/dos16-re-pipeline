@@ -159,3 +159,27 @@ def test_no_emu_field_trial_pcode_and_packed_root_detection(capsys):
     packed = json.loads(capsys.readouterr().out)
     assert packed["packer_status"] == "packed_use_dump"
     assert packed["packer_detected"] is not None
+    assert "take a dump after the first overlay loads" in (packed.get("packer_advice") or "").lower()
+
+
+def test_no_emu_map_overlays_and_trace_field_and_inspect_reasons(tmp_path: Path, capsys):
+    field_dir = GEN_DIR / "field_trial"
+    manifest = GEN_DIR / "real_rtlink" / "auto_manifest" / "manifest.json"
+
+    # 1. inspect explains target_kind & rejected_kinds cleanly in --no-emu mode
+    assert main(["--no-emu", "inspect", str(field_dir / "native_pascal_with_errstr.exe"), "--json"]) == 0
+    td = json.loads(capsys.readouterr().out)["target_detection"]
+    assert td["selected_reason"]
+    assert any(r["target_kind"] == "ms_pascal_pcode" for r in td["rejected_kinds"])
+
+    # 2. map-overlays works with 0 dumps in pure-Python --no-emu mode
+    md_out = tmp_path / "map.md"
+    assert main(["--no-emu", "map-overlays", "--exe", str(field_dir / "field_rtlink.exe"), "--out-md", str(md_out), "--json"]) == 0
+    mo = json.loads(capsys.readouterr().out)["data"]
+    assert mo["overlay_count"] >= 1
+    assert md_out.exists()
+
+    # 3. trace-field works in pure-Python --no-emu mode
+    assert main(["--no-emu", "trace-field", str(manifest), "DS:3B58", "--width", "1", "--json"]) == 0
+    tf = json.loads(capsys.readouterr().out)["data"]
+    assert len(tf["trace_confirmed_writers"]) >= 1

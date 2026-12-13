@@ -45,7 +45,7 @@ Canonical JSONL line schema:
 Response: `{"schema_version": 1, "ok": true, "command": "import-dosbox-log", "data": {"log_file": "str", "out_jsonl": "str", "records_written": 2}}`
 
 ### 3. `dos16re [--no-emu] inspect <target> [--trace <file>] [--sigs <yaml>] --json`
-Response keys: `source`, `source_kind`, `target_kind`, `target_detection`, `pcode_segments`, `packer_detected`, `packer_status`, `packer_advice`, `unpacked`, `mz_header`, `entry_point`, `flatten`, `xrefs_summary`, `enrichment`, `functions`, `strings`.
+Response keys: `source`, `source_kind`, `target_kind`, `target_detection` (`target_kind`, `selected_reason`, `rejected_kinds: [{target_kind, reason}]`, `markers_found`, `pcode_segments`), `pcode_segments`, `packer_detected`, `packer_status`, `packer_advice` (includes `"take a dump after the first overlay loads"` on packed roots), `unpacked`, `mz_header`, `entry_point`, `flatten`, `xrefs_summary`, `enrichment`, `functions`, `strings`.
 
 ### 4. `dos16re [--no-emu] flatten <target> [--out <dir>] --json`
 Response keys: `source_path`, `target_kind`, `packer_status`, `resident_region`, `data_region`, `overlay_count`, `overlays`, `overlay_relocations_applied`, `dumps`, `thunk_total`, `thunk_resolved`, `thunk_unresolved`, `thunks`.
@@ -63,33 +63,35 @@ Response:
 ```
 Note: On Clipper/dBASE p-code VM targets, stops cleanly with `ok: false, error.code: "clipper_pcode_vm"`.
 
-### 7. `dos16re [--no-emu] who-writes <target> <seg:off | DS:off> [--top 10] --json`
+### 7. `dos16re [--no-emu] who-writes <target> <seg:off | DS:off> [--width 1] [--top 20] --json`
 Response:
 ```json
 {
   "schema_version": 1, "ok": true, "command": "who-writes",
   "data": {
-    "target": "3000:3B58", "target_offset": "0x3B58", "target_flat_addr": "0x00023B58", "field": "UIState.exp_rating_flag",
-    "confirmed_writer_count": 1,
-    "writers": [{"evidence": "trace_confirmed_indirect|static_direct", "function": "str", "flat_addr": "0x...", "provenance": "(ovl2, 4F18:0013)", "runtime_seg": "0x4F18", "flatten_seg": "0x5729", "instruction": "str", "base_reg": "di", "base_value": "0x3B38", "displacement": 32, "dump_id": "dump2", "trace_seq": 108}],
-    "total_candidate_count": 32,
-    "unresolved_indirect_candidates": [{"function": "str", "flat_addr": "0x...", "provenance": "str", "instruction": "str", "score": 160, "reasons": ["exact base+disp match: ...", "same overlay as known reader (...)"]}]
+    "target": "3000:3B58", "target_offset": "0x3B58", "width": 1, "target_flat_addr": "0x00023B58", "field": "UIState.exp_rating_flag",
+    "confirmed_writer_count": 3,
+    "writers": [{"evidence": "trace_confirmed_indirect|static_const_prop_indirect|static_direct", "function": "str", "flat_addr": "0x...", "provenance": "(ovl2, 4F18:7BED)", "runtime_seg": "0x4F18", "flatten_seg": "0x5729", "instruction": "str", "base_reg": "di", "base_value": "0x3B38", "displacement": 32, "dump_id": "dump1", "trace_seq": 1}],
+    "total_candidate_count": 40, "capped_at": 20,
+    "unresolved_indirect_candidates": [{"function": "str", "flat_addr": "0x...", "provenance": "str", "instruction": "str", "score": 60, "reasons": ["same overlay as known reader (...)"]}],
+    "grouped_candidates": {"high_confidence_count": 0, "medium_confidence_count": 1, "low_confidence_count": 39, "by_function": [{"function": "str", "count": 40, "top_score": 25, "top_instruction": "str"}]}
   }
 }
 ```
 
-### 8. `dos16re [--no-emu] reachable <target> <function> [--from <entry>] --json`
+### 8. `dos16re [--no-emu] reachable <target> <function | SEG:OFF> [--from <entry | SEG:OFF>] --json`
 Response:
 ```json
 {
   "schema_version": 1, "ok": true, "command": "reachable",
   "data": {
-    "reachable": true, "is_dead": false,
-    "verdict": "reachable | reached via thunk idx N (...) | no caller anywhere (dead) | unreachable from <entry>",
+    "reachable": true, "is_dead": false, "nodes_explored": 5,
+    "verdict": "reachable | reached via thunk idx N (...) | reachable only indirectly (unresolved) | no caller anywhere (dead) | unreachable from <entry>",
     "from": "str", "target": "str", "target_flat_addr": "0x...",
     "proof_nodes": ["entry", "...", "target"],
-    "proof_edges": [{"from_function": "str", "from_insn": "0x...", "to_function": "str", "to_addr": "0x...", "edge_kind": "thunk_call|call|stored_far_fn_ptr", "via_thunk_id": 0, "note": "reached via thunk idx 0"}],
-    "thunk_table_callers": [{"thunk_id": 0, "resident_addr": "1800:0000", "pattern_name": "rtlink_e8_ea_idx8", "note": "reached via thunk idx 0"}]
+    "proof_edges": [{"from_function": "str", "from_insn": "0x...", "to_function": "str", "to_addr": "0x...", "edge_kind": "thunk_call|call|jump|stored_far_fn_ptr", "via_thunk_id": 0, "note": "reached via thunk idx 0"}],
+    "thunk_table_callers": [{"thunk_id": 2, "resident_addr": "3C18:0015", "pattern_name": "rtlink_e8_ea_idx16", "note": "reached via thunk idx 2"}],
+    "unresolved_indirect_call_sites": [{"function": "str", "flat_addr": "0x...", "provenance": "str", "instruction": "call word ptr [bx]", "kind": "indirect_call"}]
   }
 }
 ```
@@ -138,3 +140,36 @@ Response: `{"out_dir": "str", "bundle_json": "str", "ghidra_script": "str", "use
 
 ### 16. `dos16re [--no-emu] report <target> [--who-writes LOC]... [--reachable FN]... [--from ENTRY] [--gate FN]... --out <dir> --json`
 Response: `{"schema_version": 1, "ok": true, "command": "report", "data": {"out_dir": "str", "index_md": "str", "pages_written": N, "pages": [{"question": "str", "file": "str", "path": "str"}]}}`
+
+### 17. `dos16re [--no-emu] map-overlays --exe <exe> [--rtl <rtl>]... [--dump <spec>]... [--overlay-seg <seg|seg=ovl>]... [--out-md <file.md>] --json`
+Response:
+```json
+{
+  "schema_version": 1, "ok": true, "command": "map-overlays",
+  "data": {
+    "source_name": "str", "packer_status": "packed_use_dump|unpacked", "thunks_detected": 107,
+    "thunk_tables": [{"source": "dump1", "phys_addr": "0x3C181", "segment": "0x3C18", "offset": "0x0001", "entry_count": 107}],
+    "overlay_count": 12,
+    "overlays": [{"overlay_id": 12, "source_file": "str", "file_offset": "0x410B0", "size": 1152, "resident_segments": {"dump1": "0x560F"}, "match_score": 0.92, "runner_up_segment": "0x...", "runner_up_score": 0.11, "discovery_method": "thunk|dump_diff|raw_scan|rtlo_header|mz_overlay", "confidence": 1.0}],
+    "markdown_path": "str|omitted"
+  }
+}
+```
+
+### 18. `dos16re [--no-emu] trace-field <target> <DS:off | seg:off> [--width 1] [--dosbox-log <log>] [--dump-id <id>] [--top 20] --json`
+Response:
+```json
+{
+  "schema_version": 1, "ok": true, "command": "trace-field",
+  "data": {
+    "target": "3000:3B58", "target_offset": "0x3B58", "width": 2, "field": "UIState.exp_flag",
+    "trace_confirmed_writers": [{"function": "str", "provenance": "(ovl2, 4F18:7BED)", "instruction": "str", "trace_seq": 1}],
+    "trace_confirmed_readers": [{"function": "str", "provenance": "str", "instruction": "str"}],
+    "static_confirmed_writers": [{"evidence": "static_const_prop_indirect|static_direct", "function": "str", "provenance": "str", "note": "str"}],
+    "static_confirmed_readers": [{"evidence": "static_direct|static_const_prop_indirect", "function": "str", "provenance": "str"}],
+    "total_static_candidate_count": 40,
+    "static_indirect_candidates": [...],
+    "grouped_candidates": {"high_confidence_count": 0, "medium_confidence_count": 1, "low_confidence_count": 39, "by_function": [...]}
+  }
+}
+```

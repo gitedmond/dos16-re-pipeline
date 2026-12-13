@@ -133,15 +133,27 @@ def _shannon_entropy(data: bytes) -> float:
     return ent
 
 
-def packer_advice(packer_name: str | None, was_unpacked: bool) -> tuple[str, str]:
-    """Return `(packer_status, human_message)` cleanly stating 'packed, use a dump' for packed roots."""
+def packer_advice(
+    packer_name: str | None,
+    was_unpacked: bool,
+    *,
+    has_trailing_overlays: bool = False,
+) -> tuple[str, str]:
+    """Return `(packer_status, human_message)` cleanly stating 'packed, use a dump' and capture instructions."""
     if packer_name is None:
         return "unpacked", "Unpacked MZ image."
     if was_unpacked:
         return "unpacked_hook", f"Unpacked via registered hook ({packer_name})."
+    if has_trailing_overlays:
+        return (
+            "packed_use_dump",
+            f"Pocket Soft RTLink packed root detected ({packer_name}), use a dump — "
+            "take a dump after the first overlay loads (DOSBox-X: MEMDUMPBIN 0000:0000 100000) and run `dos16re build-manifest`.",
+        )
     return (
         "packed_use_dump",
-        f"packed ({packer_name}), use a dump — capture a 1 MB DOSBox-X memory dump and run `dos16re build-manifest`.",
+        f"packed ({packer_name}), use a dump — take a dump after the first overlay loads "
+        "(DOSBox-X: MEMDUMPBIN 0000:0000 100000) and run `dos16re build-manifest`.",
     )
 
 
@@ -153,7 +165,7 @@ def parse_mz_header(raw: bytes) -> MZHeader:
     sig = fields[0]
     if sig not in (b"MZ", b"ZM"):
         raise ValueError(f"Invalid DOS MZ signature: {sig!r}")
-    return MZHeader(
+    hdr = MZHeader(
         signature=sig,
         bytes_in_last_page=fields[1],
         pages_in_file=fields[2],
@@ -169,6 +181,13 @@ def parse_mz_header(raw: bytes) -> MZHeader:
         reloc_table_offset=fields[12],
         overlay_number=fields[13],
     )
+    if hdr.header_size < 28 or hdr.header_size > len(raw):
+        raise ValueError(
+            f"Malformed or truncated DOS MZ header: header_size={hdr.header_size} exceeds file size {len(raw)}"
+        )
+    if hdr.pages_in_file == 0:
+        raise ValueError("Malformed DOS MZ header: pages_in_file is 0")
+    return hdr
 
 
 def parse_relocations(raw: bytes, header: MZHeader) -> list[RelocationEntry]:

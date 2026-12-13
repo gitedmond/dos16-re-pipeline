@@ -27,17 +27,21 @@ _PCODE_SEG_MAGIC = b"PCOD"
 
 @dataclass
 class TargetDetection:
-    """Detected target architecture/runtime family and any clean-stop or p-code warnings."""
+    """Detected target architecture/runtime family with explainable selection & rejection reasons."""
 
     target_kind: str  # "dos16_rtlink", "dos16_mslink", "dos16_borland", "dos16_msc_small", "dos16_msc_medium", "clipper_pcode_vm", "ms_pascal_pcode"
     stop_decompilation: bool = False
     stop_reason: str = ""
+    selected_reason: str = ""
+    rejected_kinds: list[dict[str, str]] = field(default_factory=list)
     markers_found: list[str] = field(default_factory=list)
     pcode_segments: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "target_kind": self.target_kind,
+            "selected_reason": self.selected_reason,
+            "rejected_kinds": self.rejected_kinds,
             "stop_decompilation": self.stop_decompilation,
             "stop_reason": self.stop_reason,
             "markers_found": self.markers_found,
@@ -100,12 +104,15 @@ def detect_target_family(
 ) -> TargetDetection:
     """Detect Clipper/dBASE p-code VMs, MS Pascal p-code interpreters, Borland OVR, and MS C 5/6 models."""
     combined = raw_bytes + b"\x00" + resident_code + b"\x00" + data_bytes
+    rejected: list[dict[str, str]] = []
 
     # 1. Clipper / dBASE p-code VM -> stop cleanly instead of producing garbage C!
     clipper_hits = [m.decode("ascii", errors="replace") for m in _CLIPPER_MARKERS if m in combined]
     if clipper_hits:
         return TargetDetection(
             target_kind="clipper_pcode_vm",
+            selected_reason=f"Matched Clipper/dBASE p-code VM marker(s): {', '.join(clipper_hits)}",
+            rejected_kinds=[],
             stop_decompilation=True,
             stop_reason=(
                 "Clipper/dBASE p-code VM detected ("
@@ -115,6 +122,7 @@ def detect_target_family(
             ),
             markers_found=clipper_hits,
         )
+    rejected.append({"target_kind": "clipper_pcode_vm", "reason": "no Clipper/dBASE VM banner strings present"})
 
     # 2. MS Pascal p-code detection: require BOTH actual p-code segments AND a bytecode interpreter
     #    dispatch loop — NEVER misclassify native MS Pascal binaries just because their RTL error
@@ -143,6 +151,8 @@ def detect_target_family(
         markers = list(pcode_hits) + ["pcode_interpreter_dispatch_loop"]
         return TargetDetection(
             target_kind="ms_pascal_pcode",
+            selected_reason=f"Detected {len(pcode_segs)} PCOD segment(s) AND 16-bit bytecode interpreter dispatch loop",
+            rejected_kinds=rejected,
             stop_decompilation=False,
             stop_reason=(
                 "MS Pascal p-code interpreter loop and PCOD segment(s) detected. Reported p-code "
@@ -152,26 +162,81 @@ def detect_target_family(
             pcode_segments=pcode_segs,
         )
 
+    if pcode_hits:
+        rejected.append(
+            {
+                "target_kind": "ms_pascal_pcode",
+                "reason": (
+                    f"saw RTL error string {pcode_hits!r}, but missing required structural evidence "
+                    f"(pcode_segments={len(pcode_segs)}, interpreter_dispatch_loop={has_interp}); "
+                    "native 1988 MS Pascal binaries routinely link this error string"
+                ),
+            }
+        )
+    else:
+        rejected.append(
+            {
+                "target_kind": "ms_pascal_pcode",
+                "reason": f"no PCOD segments ({len(pcode_segs)}) and no p-code interpreter loop ({has_interp})",
+            }
+        )
+
     extra_notes = [f"native_rtl_string:{m}" for m in pcode_hits]
 
     # 3. Borland `.OVR` / VROOMM overlays
     if is_borland:
-        return TargetDetection(target_kind="dos16_borland", markers_found=["FBOV", *extra_notes])
+        return TargetDetection(
+            target_kind="dos16_borland",
+            selected_reason="Detected Borland FBOV overlay header / VROOMM overlay table",
+            rejected_kinds=rejected,
+            markers_found=["FBOV", *extra_notes],
+        )
+    rejected.append({"target_kind": "dos16_borland", "reason": "no Borland FBOV overlay header found"})
 
     # 4. Real RTLink (`E8/EA/idx`) vs MS LINK (`INT 3Fh`)
     if has_rtlink_e8_ea:
-        return TargetDetection(target_kind="dos16_rtlink", markers_found=extra_notes)
+        return TargetDetection(
+            target_kind="dos16_rtlink",
+            selected_reason="Detected Pocket Soft .RTLink E8/EA/idx thunk table run(s)",
+            rejected_kinds=rejected,
+            markers_found=extra_notes,
+        )
     if has_overlays:
-        return TargetDetection(target_kind="dos16_mslink", markers_found=extra_notes)
+        rejected.append({"target_kind": "dos16_rtlink", "reason": "overlays present without E8/EA/idx RTLink thunk stubs"})
+        return TargetDetection(
+            target_kind="dos16_mslink",
+            selected_reason="Detected 16-bit DOS overlays using MS LINK / INT 3Fh or container layout",
+            rejected_kinds=rejected,
+            markers_found=extra_notes,
+        )
 
     # 5. Plain MS C 5/6 Small vs Medium model (no overlays):
-    #    Detect `cdecl` caller cleanup (`83 C4 xx` = `add sp, imm8` after `call` / `lcall`) + near vs far calls
     has_add_sp = b"\x83\xC4" in resident_code
     has_far_ret = b"\xCB" in resident_code
     has_far_call = b"\x9A" in resident_code
     if has_add_sp:
+        rejected.append({"target_kind": "dos16_mslink", "reason": "no overlay tables or companion overlay files detected"})
         if has_far_ret and has_far_call:
-            return TargetDetection(target_kind="dos16_msc_medium", markers_found=["cdecl_add_sp", "far_calls", *extra_notes])
-        return TargetDetection(target_kind="dos16_msc_small", markers_found=["cdecl_add_sp", "near_calls", *extra_notes])
+            rejected.append({"target_kind": "dos16_msc_small", "reason": "far call (9A) and far return (CB) indicate medium/large code model"})
+            return TargetDetection(
+                target_kind="dos16_msc_medium",
+                selected_reason="Detected cdecl caller cleanup (add sp, imm8) with far calls/returns and no overlays",
+                rejected_kinds=rejected,
+                markers_found=["cdecl_add_sp", "far_calls", *extra_notes],
+            )
+        rejected.append({"target_kind": "dos16_msc_medium", "reason": "no far call/return pair detected; near calls indicate small model"})
+        return TargetDetection(
+            target_kind="dos16_msc_small",
+            selected_reason="Detected cdecl caller cleanup (add sp, imm8) with near calls and no overlays",
+            rejected_kinds=rejected,
+            markers_found=["cdecl_add_sp", "near_calls", *extra_notes],
+        )
 
-    return TargetDetection(target_kind="dos16_rtlink", markers_found=extra_notes)
+    rejected.append({"target_kind": "dos16_msc_small", "reason": "no cdecl caller cleanup (add sp, imm8) found in resident code"})
+    rejected.append({"target_kind": "dos16_msc_medium", "reason": "no cdecl caller cleanup (add sp, imm8) found in resident code"})
+    return TargetDetection(
+        target_kind="dos16_rtlink",
+        selected_reason="Defaulted to native 16-bit DOS MS Pascal / RTLink target (callee-cleanup or packed root requiring live dump)",
+        rejected_kinds=rejected,
+        markers_found=extra_notes,
+    )

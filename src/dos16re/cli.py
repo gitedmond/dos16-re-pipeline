@@ -23,6 +23,7 @@ from dos16re.ingest import (
     build_manifest_from_dumps,
     import_dosbox_x_log,
     load_target,
+    map_overlays,
     parse_dump_cli_arg,
 )
 from dos16re.models import FunctionInfo
@@ -31,6 +32,7 @@ from dos16re.query import (
     query_gate,
     query_reachable,
     query_strings_with_sites,
+    query_trace_field,
     query_watch_run,
     query_who_writes,
 )
@@ -68,14 +70,70 @@ def _load_pipeline(
     return image, program, xref_db, functions, enrichment, matcher
 
 
-def _resolve_func_selector(selector: str, functions: dict[int, FunctionInfo]) -> FunctionInfo | None:
+def _parse_seg_off_selector(s: str) -> tuple[int, int] | None:
+    """Parse `560F:038C` or `0x560F:0x038C` into `(seg, off)` or return None."""
+    st = s.strip()
+    if ":" not in st:
+        return None
+    lhs, rhs = st.split(":", 1)
+    lhs = lhs.strip()
+    rhs = rhs.strip()
+    if not lhs or not rhs or lhs.upper() == "DS":
+        return None
+    try:
+        seg = int(lhs, 16)
+        off = int(rhs, 16)
+        return seg & 0xFFFF, off & 0xFFFF
+    except ValueError:
+        return None
+
+
+def _resolve_func_selector(
+    selector: str,
+    functions: dict[int, FunctionInfo],
+    program: Any = None,
+) -> FunctionInfo | None:
     s = selector.strip()
+
+    # 1. Support `SEG:OFF` addressing into ANY resident overlay, resident code, or thunk!
+    segoff = _parse_seg_off_selector(s)
+    if segoff is not None and program is not None:
+        seg, off = segoff
+        faddr, _kind = program.resolve_seg_off_to_flat(seg, off)
+        if faddr is not None:
+            if faddr in functions:
+                return functions[faddr]
+            for f in functions.values():
+                if f.flat_addr <= faddr < f.flat_addr + f.size:
+                    return f
+            # Synthesize a FunctionInfo on demand if `faddr` points into valid code inside a resident overlay
+            reg = program.region_for_flat_addr(faddr)
+            if reg is not None and reg.kind in ("resident", "overlay"):
+                rel_off = faddr - reg.flat_base
+                synth = FunctionInfo(
+                    name=f"{reg.region_id}_sub_{rel_off:04X}",
+                    flat_addr=faddr,
+                    size=max(1, reg.size - rel_off),
+                    region_id=reg.region_id,
+                    overlay_id=reg.overlay_id,
+                    orig_seg=seg,
+                    orig_off=rel_off,
+                )
+                functions[faddr] = synth
+                return synth
+
+    # 2. Flat address (hex or decimal)
     try:
         addr = int(s, 16) if s.lower().startswith("0x") else int(s)
         if addr in functions:
             return functions[addr]
+        for f in functions.values():
+            if f.flat_addr <= addr < f.flat_addr + f.size:
+                return f
     except ValueError:
         pass
+
+    # 3. Function / symbol name (case-insensitive)
     for f in functions.values():
         if f.name.lower() == s.lower():
             return f
@@ -112,8 +170,15 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    print(f"Target:   {image.source_path} ({image.source_kind})")
-    print(f"Packer:   {image.packer_detected or 'none'} (unpacked={image.unpacked})")
+    print(f"Target:   {image.source_path} ({image.source_kind}, kind={image.target_kind})")
+    td = image.metadata.get("target_detection") or {}
+    if td.get("selected_reason"):
+        print(f"Reason:   {td['selected_reason']}")
+    for rj in td.get("rejected_kinds", []):
+        print(f"  rejected {rj['target_kind']}: {rj['reason']}")
+    print(f"Packer:   {image.packer_detected or 'none'} (status={image.packer_status}, unpacked={image.unpacked})")
+    if image.metadata.get("packer_advice"):
+        print(f"Advice:   {image.metadata['packer_advice']}")
     print(f"Entry:    {image.entry_point}")
     print(f"Overlays: {len(program.overlay_regions)} | Thunks: {len(program.thunks)} (unresolved={len(program.unresolved_thunks)})")
     print(f"Strings:  {len(xref_db.strings)} | XRefs: {len(xref_db.xrefs)} (unresolved indirect={len(xref_db.unresolved_indirects())})")
@@ -175,8 +240,18 @@ def _cmd_xrefs(args: argparse.Namespace) -> int:
         return 0
 
     if args.to:
-        fn = _resolve_func_selector(args.to, functions)
-        target_addr = fn.flat_addr if fn else (int(args.to, 16) if args.to.lower().startswith("0x") else int(args.to))
+        fn = _resolve_func_selector(args.to, functions, program)
+        if fn is not None:
+            target_addr = fn.flat_addr
+        else:
+            segoff = _parse_seg_off_selector(args.to)
+            if segoff is not None:
+                resolved_fa, _ = program.resolve_seg_off_to_flat(segoff[0], segoff[1])
+                if resolved_fa is None:
+                    raise ValueError(f"Address {args.to!r} not found in any resident segment or overlay")
+                target_addr = resolved_fa
+            else:
+                target_addr = int(args.to, 16) if args.to.lower().startswith("0x") else int(args.to)
         refs = xref_db.xrefs_to(target_addr)
     elif args.unresolved:
         refs = xref_db.unresolved_indirects()
@@ -229,7 +304,7 @@ def _cmd_decompile(args: argparse.Namespace) -> int:
     style = args.style
 
     if args.func:
-        fn = _resolve_func_selector(args.func, functions)
+        fn = _resolve_func_selector(args.func, functions, program)
         if fn is None:
             raise ValueError(f"Function {args.func!r} not found")
         df = decompile_function(program, xref_db, functions, fn, style=style, sig_matcher=matcher)
@@ -419,7 +494,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
     targets: list[FunctionInfo] = []
     if args.func:
-        fn = _resolve_func_selector(args.func, functions)
+        fn = _resolve_func_selector(args.func, functions, program)
         if fn is None:
             print(f"Error: function {args.func!r} not found", file=sys.stderr)
             return 1
@@ -480,7 +555,7 @@ def _cmd_fuzz(args: argparse.Namespace) -> int:
         overlay_file=args.overlay_file,
     )
     decompiled = decompile_program(program, xref_db, functions, style="c", sig_matcher=matcher)
-    fn = _resolve_func_selector(args.func, functions)
+    fn = _resolve_func_selector(args.func, functions, program)
     if fn is None:
         raise ValueError(f"Function {args.func!r} not found")
     rep = fuzz_function_against_oracle(
@@ -501,15 +576,33 @@ def _cmd_fuzz(args: argparse.Namespace) -> int:
     return 1 if rep.failed else 0
 
 
+def _parse_overlay_seg_args(raw_list: list[str] | None) -> tuple[list[int], dict[int, int]]:
+    """Parse `--overlay-seg 560F` (seeded) and `--overlay-seg 560F=12` (forced assignment)."""
+    seeded: list[int] = []
+    forced: dict[int, int] = {}
+    for item in raw_list or []:
+        s = item.strip()
+        if "=" in s:
+            seg_s, ovl_s = s.split("=", 1)
+            seg_val = int(seg_s.strip(), 16)
+            ovl_val = int(ovl_s.strip(), 0)
+            seeded.append(seg_val)
+            forced[seg_val] = ovl_val
+        else:
+            seeded.append(int(s, 16))
+    return seeded, forced
+
+
 def _cmd_build_manifest(args: argparse.Namespace) -> int:
     dump_specs = [parse_dump_cli_arg(d, idx) for idx, d in enumerate(args.dump)]
-    cand_segs = [int(s, 16) if s.lower().startswith("0x") else int(s, 16) for s in (args.overlay_seg or [])]
+    cand_segs, forced_map = _parse_overlay_seg_args(args.overlay_seg)
     res = build_manifest_from_dumps(
         dumps=dump_specs,
         exe_path=args.exe,
         rtl_paths=args.rtl or [],
         out_dir=args.out,
         candidate_overlay_segments=cand_segs or None,
+        forced_overlay_assignments=forced_map or None,
         reloc_spec_path=args.relocs,
         symbols_path=args.symbols,
         trace_file=args.trace,
@@ -528,6 +621,87 @@ def _cmd_build_manifest(args: argparse.Namespace) -> int:
         for dm in res["dumps"]:
             print(f"  {dm['dump_id']}: residents={dm['resident_overlays']} scores={dm['match_scores']} per_overlay={dm.get('per_overlay_scores', {})}")
     return 0
+
+
+def _cmd_map_overlays(args: argparse.Namespace) -> int:
+    dump_specs = [parse_dump_cli_arg(d, idx) for idx, d in enumerate(args.dump or [])]
+    cand_segs, forced_map = _parse_overlay_seg_args(args.overlay_seg)
+    res = map_overlays(
+        exe_path=args.exe,
+        rtl_paths=args.rtl or [],
+        dumps=dump_specs,
+        candidate_overlay_segments=cand_segs or None,
+        forced_overlay_assignments=forced_map or None,
+        reloc_spec_path=args.relocs,
+        out_md=args.out_md,
+    )
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "map-overlays", "data": res}, indent=2))
+    else:
+        print(f"Overlay map for {res['source_name']} ({res['overlay_count']} overlays, {res['thunks_detected']} thunks):")
+        for o in res["overlays"]:
+            sc = f"{o['match_score']:.2f}" if o["match_score"] is not None else "-"
+            print(
+                f"  ovl{o['overlay_id']:3d}  {o['file_offset']:8s}  {o['size']:6d}B  "
+                f"residents={o['resident_segments']}  score={sc}  method={o['discovery_method']}  conf={o['confidence']:.2f}"
+            )
+        if res.get("markdown_path"):
+            print(f"Wrote Markdown report: {res['markdown_path']}")
+    return 0
+
+
+def _cmd_trace_field(args: argparse.Namespace) -> int:
+    import tempfile
+
+    trace_path = args.trace
+    tmp_jsonl: Path | None = None
+    try:
+        if args.dosbox_log:
+            fd_dir = Path(tempfile.mkdtemp(prefix="dos16re_tf_"))
+            tmp_jsonl = fd_dir / "imported_watch.jsonl"
+            import_dosbox_x_log(args.dosbox_log, tmp_jsonl, dump_id=args.dump_id)
+            trace_path = str(tmp_jsonl)
+
+        _, program, xref_db, functions, _, _ = _load_pipeline(
+            args.target,
+            trace_path=trace_path,
+            sigs_path=args.sigs,
+            thunk_patterns_path=args.thunk_patterns,
+            overlay_file=args.overlay_file,
+        )
+        res = query_trace_field(
+            program,
+            xref_db,
+            functions,
+            args.location,
+            width=args.width,
+            top=args.top,
+        )
+        if args.json:
+            print(json.dumps({"schema_version": 1, "ok": True, "command": "trace-field", "data": res}, indent=2))
+        else:
+            print(f"Field Trace: {res['target']} +{res['width']}B ({res['field']})")
+            print(f"  Trace-confirmed writers:  {len(res['trace_confirmed_writers'])}")
+            for w in res["trace_confirmed_writers"]:
+                print(f"    [TRACE W] {w['function']} {w['provenance']}: {w['instruction']} (val={w.get('value')} seq={w.get('trace_seq')})")
+            print(f"  Trace-confirmed readers:  {len(res['trace_confirmed_readers'])}")
+            for r in res["trace_confirmed_readers"]:
+                print(f"    [TRACE R] {r['function']} {r['provenance']}: {r['instruction']}")
+            print(f"  Static-confirmed writers: {len(res['static_confirmed_writers'])}")
+            for w in res["static_confirmed_writers"]:
+                print(f"    [STATIC W] {w['function']} {w['provenance']}: {w['instruction']} ({w.get('note', '')})")
+            print(f"  Static-confirmed readers: {len(res['static_confirmed_readers'])}")
+            for r in res["static_confirmed_readers"]:
+                print(f"    [STATIC R] {r['function']} {r['provenance']}: {r['instruction']}")
+            print(f"  Static indirect write candidates: showing {len(res['static_indirect_candidates'])} of {res['total_static_candidate_count']}")
+        return 0
+    finally:
+        if tmp_jsonl and tmp_jsonl.exists():
+            try:
+                tmp_jsonl.unlink()
+                tmp_jsonl.parent.rmdir()
+            except OSError:
+                pass
 
 
 def _cmd_import_dosbox_log(args: argparse.Namespace) -> int:
@@ -588,7 +762,14 @@ def _cmd_who_writes(args: argparse.Namespace) -> int:
         thunk_patterns_path=args.thunk_patterns,
         overlay_file=args.overlay_file,
     )
-    res = query_who_writes(program, xref_db, functions, args.location)
+    res = query_who_writes(
+        program,
+        xref_db,
+        functions,
+        args.location,
+        width=getattr(args, "width", 1),
+        top=getattr(args, "top", 20),
+    )
     if args.json:
         print(json.dumps({"schema_version": 1, "ok": True, "command": "who-writes", "data": res}, indent=2))
     else:
@@ -614,11 +795,11 @@ def _cmd_reachable(args: argparse.Namespace) -> int:
         thunk_patterns_path=args.thunk_patterns,
         overlay_file=args.overlay_file,
     )
-    tgt_fn = _resolve_func_selector(args.function, functions)
+    tgt_fn = _resolve_func_selector(args.function, functions, program)
     if tgt_fn is None:
         raise ValueError(f"Target function {args.function!r} not found")
     if args.entry:
-        from_fn = _resolve_func_selector(args.entry, functions)
+        from_fn = _resolve_func_selector(args.entry, functions, program)
         if from_fn is None:
             raise ValueError(f"Entry function {args.entry!r} not found")
     else:
@@ -658,7 +839,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         thunk_patterns_path=args.thunk_patterns,
         overlay_file=args.overlay_file,
     )
-    tgt_fn = _resolve_func_selector(args.function, functions)
+    tgt_fn = _resolve_func_selector(args.function, functions, program)
     if tgt_fn is None:
         raise ValueError(f"Function {args.function!r} not found")
     res = query_gate(program, xref_db, functions, tgt_fn.flat_addr, sig_matcher=matcher)
@@ -679,7 +860,20 @@ def _cmd_strings(args: argparse.Namespace) -> int:
         thunk_patterns_path=args.thunk_patterns,
         overlay_file=args.overlay_file,
     )
-    res = query_strings_with_sites(program, xref_db, functions, substring=args.filter, sig_matcher=matcher)
+    func_filter_addr = None
+    if getattr(args, "func", None):
+        f_sel = _resolve_func_selector(args.func, functions, program)
+        if f_sel is None:
+            raise ValueError(f"Function {args.func!r} not found")
+        func_filter_addr = f_sel.flat_addr
+    res = query_strings_with_sites(
+        program,
+        xref_db,
+        functions,
+        substring=args.filter,
+        func_filter_addr=func_filter_addr,
+        sig_matcher=matcher,
+    )
     if args.json:
         print(json.dumps({"schema_version": 1, "ok": True, "command": "strings", "data": res}, indent=2))
     else:
@@ -700,7 +894,7 @@ def _cmd_watch_run(args: argparse.Namespace) -> int:
         thunk_patterns_path=args.thunk_patterns,
         overlay_file=args.overlay_file,
     )
-    fn = _resolve_func_selector(args.function, functions)
+    fn = _resolve_func_selector(args.function, functions, program)
     if fn is None:
         raise ValueError(f"Function {args.function!r} not found")
 
@@ -866,6 +1060,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--json", action="store_true", help="Output JSON")
     p_bm.set_defaults(func_handler=_cmd_build_manifest)
 
+    p_mo = sub.add_parser("map-overlays", help="Map every overlay in an EXE/RTL across zero or more dumps (JSON + Markdown)")
+    p_mo.add_argument("--no-emu", action="store_true", default=argparse.SUPPRESS)
+    p_mo.add_argument("--exe", required=True, help="Path to 16-bit DOS .EXE")
+    p_mo.add_argument("--rtl", action="append", default=[], help="Optional shared .RTL/.OVL file (repeatable)")
+    p_mo.add_argument("--dump", action="append", default=[], help="Optional 1 MB memory dump spec: path.bin:cs=...,ds=...,ss=...[,id=...]")
+    p_mo.add_argument("--overlay-seg", action="append", default=[], help="Optional seeded/forced overlay segment hex (`560F` or `560F=12`)")
+    p_mo.add_argument("--relocs", default=None, help="Optional per-overlay relocation index JSON")
+    p_mo.add_argument("--out-md", default=None, help="Optional output path for auditable Markdown overlay map report")
+    p_mo.add_argument("--json", action="store_true", help="Output JSON")
+    p_mo.set_defaults(func_handler=_cmd_map_overlays)
+
+    p_tf = sub.add_parser("trace-field", help="Trace all writers and readers of a DS field (offset + width) with optional DOSBox-X log")
+    _add_common(p_tf)
+    p_tf.add_argument("location", help="Target DS field location such as DS:3B58 or 3000:3B58")
+    p_tf.add_argument("--width", type=int, default=1, help="Field width in bytes (default: 1)")
+    p_tf.add_argument("--dosbox-log", default=None, help="Optional raw DOSBox-X memory-watch log to import and correlate")
+    p_tf.add_argument("--dump-id", default=None, help="Optional dump_id tag for imported DOSBox-X log records")
+    p_tf.add_argument("--top", type=int, default=20, help="Cap ranked static indirect candidates (default: 20)")
+    p_tf.add_argument("--json", action="store_true", help="Output JSON")
+    p_tf.set_defaults(func_handler=_cmd_trace_field)
+
     p_dbl = sub.add_parser("import-dosbox-log", help="Convert a DOSBox-X debugger trace/watch log into canonical JSONL trace format")
     p_dbl.add_argument("--no-emu", action="store_true", default=argparse.SUPPRESS)
     p_dbl.add_argument("log_file", help="Path to DOSBox-X debugger log")
@@ -884,7 +1099,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ww = sub.add_parser("who-writes", help="Find all static and trace-confirmed instructions that write to <seg:off | DS:off>")
     _add_common(p_ww)
     p_ww.add_argument("location", help="Target address such as DS:3B58 or 2000:3B58")
-    p_ww.add_argument("--top", type=int, default=10, help="Max ranked static indirect candidates to print in text mode (default: 10)")
+    p_ww.add_argument("--width", type=int, default=1, help="Field width in bytes (default: 1)")
+    p_ww.add_argument("--top", type=int, default=20, help="Cap ranked static indirect candidates returned (default: 20)")
     p_ww.add_argument("--json", action="store_true", help="Output JSON")
     p_ww.set_defaults(func_handler=_cmd_who_writes)
 
@@ -905,6 +1121,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_str)
     p_str.add_argument("--show-sites", action="store_true", help="Include displaying function and branch guard condition per string")
     p_str.add_argument("--filter", default=None, help="Optional substring filter")
+    p_str.add_argument("--func", default=None, help="Filter strings to sites inside a specific function name, flat addr, or SEG:OFF")
     p_str.add_argument("--json", action="store_true", help="Output JSON")
     p_str.set_defaults(func_handler=_cmd_strings)
 
@@ -959,7 +1176,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 2
-    except (ValueError, FileNotFoundError, KeyError, RuntimeError) as exc:
+    except (
+        ValueError,
+        FileNotFoundError,
+        KeyError,
+        RuntimeError,
+        OSError,
+        struct.error,
+        IndexError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+    ) as exc:
         if getattr(args, "json", False):
             print(
                 json.dumps(
@@ -975,6 +1202,21 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 1
+    except Exception as exc:  # pragma: no cover - defensive JSON safety net
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "ok": False,
+                        "command": getattr(args, "command", None),
+                        "error": {"code": type(exc).__name__.lower(), "message": str(exc)},
+                    },
+                    indent=2,
+                )
+            )
+            return 1
+        raise
     finally:
         if getattr(args, "no_emu", False):
             set_no_emu(False)

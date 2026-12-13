@@ -137,20 +137,23 @@ def test_field5_who_writes_uses_trace_runtime_segment_and_ranks_static_candidate
     assert f"{TRACE_RUNTIME_SEG:04X}:" in w0["provenance"]
     assert f"{FLATTEN_OVL_SEG:04X}:" not in w0["provenance"]
 
-    # Part B: WITHOUT trace -> static indirect candidates MUST be ranked so `ovl2_write_ui_flag_exact`
-    # (same overlay as reader `ovl2_read_ui_flag`, matching disp +0x20, base `di` loaded from 0x3B38 near 0x3B58!)
-    # ranks #1 ahead of all 32 decoy indirect writes!
+    # Part B: WITHOUT trace -> `ovl2_write_ui_flag_exact` is statically resolved via DI constant propagation
+    # into confirmed writers, AND remaining static indirect candidates are ranked so same-overlay candidates
+    # (`ovl2_decoy_writer_a`, co-located with reader `ovl2_read_ui_flag`) outrank all 30 `ovl3` decoys!
     img_no_tr, _ = load_target(res["manifest_path"])
     prog_nt = flatten_program(img_no_tr)
     xref_nt = build_xref_database(prog_nt)
     funcs_nt = discover_and_analyze_functions(prog_nt, xref_nt)
 
     ww_nt = query_who_writes(prog_nt, xref_nt, funcs_nt, "DS:3B58")
+    assert any(
+        w["function"] == "ovl2_write_ui_flag_exact" and w["evidence"] == "static_const_prop_indirect"
+        for w in ww_nt["writers"]
+    )
     cands = ww_nt["unresolved_indirect_candidates"]
     assert len(cands) >= 30
-    assert cands[0]["function"] == "ovl2_write_ui_flag_exact"
-    assert cands[0]["score"] > cands[1]["score"]
-    assert any("base" in r.lower() or "near" in r.lower() or "exact" in r.lower() for r in cands[0]["reasons"])
+    assert cands[0]["function"] == "ovl2_decoy_writer_a"
+    assert cands[0]["score"] > cands[-1]["score"]
     assert any("same overlay" in r.lower() for r in cands[0]["reasons"])
 
 
