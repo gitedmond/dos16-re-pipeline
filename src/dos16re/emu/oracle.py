@@ -224,6 +224,21 @@ class Dos16Oracle:
             def _read_fpu_mem(op_obj: Any) -> float | None:
                 phys, off = _resolve_mem_phys(op_obj)
                 raw = bytes(u.mem_read(phys, op_obj.size))
+                if record_trace and data_phys <= phys < data_phys + max(len(data_reg.data), 0x4000):
+                    watch_events.append(
+                        {
+                            "seq": len(watch_events) + 1,
+                            "overlay_id": active_overlay_id[0],
+                            "cs": f"0x{cs_v:04X}",
+                            "ip": f"0x{ip_v:04X}",
+                            "op": "r",
+                            "seg": f"0x{data_reg.runtime_segment:04X}",
+                            "off": f"0x{phys - data_phys:04X}",
+                            "size": op_obj.size,
+                            "value": int.from_bytes(raw, "little"),
+                            "insn": f"{mnem} {dec.op_str}".strip(),
+                        }
+                    )
                 if op_obj.size == 8:
                     err = is_f64_denormal_or_nan(raw)
                     if err:
@@ -288,14 +303,37 @@ class Dos16Oracle:
                         if iv < -32768 or iv > 32767:
                             _trigger_fpu_trap(u, "fpu_invalid", cs_v, ip_v, f"int16 overflow ({val})")
                             return False
-                        u.mem_write(phys, struct.pack("<h", iv))
+                        out_raw = struct.pack("<h", iv)
+                        u.mem_write(phys, out_raw)
                     elif op0.size == 4:
-                        u.mem_write(phys, struct.pack("<i", iv))
+                        out_raw = struct.pack("<i", iv)
+                        u.mem_write(phys, out_raw)
+                    else:
+                        out_raw = b""
                 else:
                     if op0.size == 8:
-                        u.mem_write(phys, struct.pack("<d", val))
+                        out_raw = struct.pack("<d", val)
+                        u.mem_write(phys, out_raw)
                     elif op0.size == 4:
-                        u.mem_write(phys, struct.pack("<f", val))
+                        out_raw = struct.pack("<f", val)
+                        u.mem_write(phys, out_raw)
+                    else:
+                        out_raw = b""
+                if record_trace and out_raw and data_phys <= phys < data_phys + max(len(data_reg.data), 0x4000):
+                    watch_events.append(
+                        {
+                            "seq": len(watch_events) + 1,
+                            "overlay_id": active_overlay_id[0],
+                            "cs": f"0x{cs_v:04X}",
+                            "ip": f"0x{ip_v:04X}",
+                            "op": "w",
+                            "seg": f"0x{data_reg.runtime_segment:04X}",
+                            "off": f"0x{phys - data_phys:04X}",
+                            "size": len(out_raw),
+                            "value": int.from_bytes(out_raw, "little"),
+                            "insn": f"{mnem} {dec.op_str}".strip(),
+                        }
+                    )
                 return True
 
             return True

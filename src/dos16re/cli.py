@@ -26,6 +26,14 @@ from dos16re.ingest import (
     parse_dump_cli_arg,
 )
 from dos16re.models import FunctionInfo
+from dos16re.query import (
+    parse_mem_override,
+    query_gate,
+    query_reachable,
+    query_strings_with_sites,
+    query_watch_run,
+    query_who_writes,
+)
 from dos16re.runtime_cfg import EmulationUnavailableError, set_no_emu
 from dos16re.verify import TestVector, verify_function_differential
 
@@ -434,6 +442,153 @@ def _cmd_learn_sigs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_who_writes(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, _ = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    res = query_who_writes(program, xref_db, functions, args.location)
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "who-writes", "data": res}, indent=2))
+    else:
+        print(f"Target: {res['target']} ({res['field']}) | Confirmed writers: {res['confirmed_writer_count']}")
+        for w in res["writers"]:
+            extra = f" [dump={w.get('dump_id')} seq={w.get('trace_seq')}]" if w.get("dump_id") or w.get("trace_seq") else ""
+            print(f"  [{w['evidence']}] {w['function']} @ {w['flat_addr']} {w['provenance']}: {w['instruction']}{extra}")
+        if res["unresolved_indirect_candidates"]:
+            print(f"Unresolved indirect write candidates: {len(res['unresolved_indirect_candidates'])}")
+    return 0
+
+
+def _cmd_reachable(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, _ = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    tgt_fn = _resolve_func_selector(args.function, functions)
+    if tgt_fn is None:
+        raise ValueError(f"Target function {args.function!r} not found")
+    if args.entry:
+        from_fn = _resolve_func_selector(args.entry, functions)
+        if from_fn is None:
+            raise ValueError(f"Entry function {args.entry!r} not found")
+    else:
+        ep_flat = program.overlay_flat_addr(None, program.image.entry_point.offset)
+        from_fn = functions.get(ep_flat) if ep_flat is not None else next(iter(functions.values()))
+        if from_fn is None:
+            raise ValueError("Could not determine entry function; pass --from <entry>")
+
+    res = query_reachable(program, xref_db, functions, tgt_fn.flat_addr, from_fn.flat_addr)
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "reachable", "data": res}, indent=2))
+    else:
+        print(f"{res['target']} from {res['from']}: {res['verdict']}")
+        if res["reachable"]:
+            print("  Proof path: " + " -> ".join(res["proof_nodes"]))
+        else:
+            ev = res["search_evidence"]
+            print(
+                f"  Search evidence: explored={ev['nodes_explored_from_entry']}, "
+                f"direct_callers={ev['direct_callers']}, thunk_callers={ev['thunk_callers']}, "
+                f"stored_fn_ptrs={ev['stored_fn_ptr_refs']}"
+            )
+    return 0
+
+
+def _cmd_gate(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    tgt_fn = _resolve_func_selector(args.function, functions)
+    if tgt_fn is None:
+        raise ValueError(f"Function {args.function!r} not found")
+    res = query_gate(program, xref_db, functions, tgt_fn.flat_addr, sig_matcher=matcher)
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "gate", "data": res}, indent=2))
+    else:
+        print(f"Gate conditions for {res['target']} ({res['provenance']}):")
+        for cs in res["call_sites"]:
+            print(f"  Caller {cs['caller']} @ {cs['call_site_addr']} [{cs['call_kind']}]: {cs['guard_summary']}")
+    return 0
+
+
+def _cmd_strings(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    res = query_strings_with_sites(program, xref_db, functions, substring=args.filter, sig_matcher=matcher)
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "strings", "data": res}, indent=2))
+    else:
+        for item in res["strings"]:
+            s = item["string"]
+            print(f"{s['flat_addr']} ({s['kind']} @ DS+{s['data_offset']}): \"{s['value']}\"")
+            if args.show_sites:
+                for site in item["sites"]:
+                    print(f"  -> {site['function']} @ {site['site_addr']} | when: {site['condition']}")
+    return 0
+
+
+def _cmd_watch_run(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, _ = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    fn = _resolve_func_selector(args.function, functions)
+    if fn is None:
+        raise ValueError(f"Function {args.function!r} not found")
+
+    call_args: list[tuple[int, int]] = []
+    for a in args.arg or []:
+        if ":" in a:
+            sz_s, val_s = a.split(":", 1)
+            if sz_s == "f32":
+                call_args.append((struct.unpack("<I", struct.pack("<f", float(val_s)))[0], 4))
+            else:
+                call_args.append((int(val_s, 0), int(sz_s)))
+        else:
+            call_args.append((int(a, 0), 2))
+
+    init_regs: dict[str, int] = {}
+    for r in args.reg or []:
+        rk, rv = r.split("=", 1)
+        init_regs[rk.strip().lower()] = int(rv.strip(), 0)
+
+    mem_ov: dict[int, bytes] = {}
+    for m in args.mem or []:
+        off, raw_b = parse_mem_override(m)
+        mem_ov[off] = raw_b
+
+    res = query_watch_run(program, fn, args=call_args, initial_regs=init_regs, data_overrides=mem_ov)
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "watch-run", "data": res}, indent=2))
+    else:
+        if res["trapped"]:
+            print(f"[TRAP] {res['trap_message']}")
+        else:
+            print(f"{res['function']} -> AX={res['ax_i16']} (0x{res['ax']:04X}) | overlays={res['overlays_loaded']}")
+        for ev in res["watch_events"]:
+            print(f"  #{ev['seq']:3d} [{ev['op'].upper()}] {ev['seg']}:{ev['off']} ({ev['field']}) size={ev['size']} val={ev['value']} @ {ev['cs']}:{ev['ip']} ({ev['insn']})")
+    return 0
+
+
 def _cmd_export_ghidra(args: argparse.Namespace) -> int:
     _, program, xref_db, functions, _, _ = _load_pipeline(
         args.target,
@@ -536,6 +691,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--out", default=None, help="Output YAML signature file path")
     p_ls.add_argument("--json", action="store_true", help="Output JSON")
     p_ls.set_defaults(func_handler=_cmd_learn_sigs)
+
+    p_ww = sub.add_parser("who-writes", help="Find all static and trace-confirmed instructions that write to <seg:off | DS:off>")
+    _add_common(p_ww)
+    p_ww.add_argument("location", help="Target address such as DS:3B58 or 2000:3B58")
+    p_ww.add_argument("--json", action="store_true", help="Output JSON")
+    p_ww.set_defaults(func_handler=_cmd_who_writes)
+
+    p_rch = sub.add_parser("reachable", help="Check if <function> is reachable from --from <entry> across near/far/thunk/fn-ptr edges")
+    _add_common(p_rch)
+    p_rch.add_argument("function", help="Target function name or flat address")
+    p_rch.add_argument("--from", dest="entry", default=None, help="Starting entry function name or flat address (defaults to program entry)")
+    p_rch.add_argument("--json", action="store_true", help="Output JSON")
+    p_rch.set_defaults(func_handler=_cmd_reachable)
+
+    p_gate = sub.add_parser("gate", help="Show branch conditions guarding every call site of <function> in data terms")
+    _add_common(p_gate)
+    p_gate.add_argument("function", help="Target function name or flat address")
+    p_gate.add_argument("--json", action="store_true", help="Output JSON")
+    p_gate.set_defaults(func_handler=_cmd_gate)
+
+    p_str = sub.add_parser("strings", help="List discovered UI strings (LSTRING / C string) and optionally their display sites & conditions")
+    _add_common(p_str)
+    p_str.add_argument("--show-sites", action="store_true", help="Include displaying function and branch guard condition per string")
+    p_str.add_argument("--filter", default=None, help="Optional substring filter")
+    p_str.add_argument("--json", action="store_true", help="Output JSON")
+    p_str.set_defaults(func_handler=_cmd_strings)
+
+    p_wr = sub.add_parser("watch-run", help="Run <function> in Unicorn with given inputs and log every memory read/write with struct field names")
+    _add_common(p_wr)
+    p_wr.add_argument("function", help="Function name or flat address")
+    p_wr.add_argument("--arg", action="append", default=[], help="Pascal argument: <int> or <bytes>:<val> or f32:<val> (repeatable)")
+    p_wr.add_argument("--reg", action="append", default=[], help="Initial register: di=0x3B38 (repeatable)")
+    p_wr.add_argument("--mem", action="append", default=[], help="Data-segment override: 0x01C0=f64:12.5 or 0x0124=u8:1 or 0x01C0=hex:... (repeatable)")
+    p_wr.add_argument("--json", action="store_true", help="Output JSON")
+    p_wr.set_defaults(func_handler=_cmd_watch_run)
 
     p_gh = sub.add_parser("export-ghidra", help="Export flattened overlay map, resolved thunks, and Ghidra import script")
     _add_common(p_gh)
