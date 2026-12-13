@@ -199,6 +199,15 @@ struct AutomationState {
     /* INT 21h handle tracking & dumpon */
     std::map<uint16_t, std::string> handle_names;
     DumpOnRule dumpon;
+
+    /* INT 67h EMS page-frame tracking */
+    struct EmsSlot {
+        bool mapped = false;
+        uint16_t handle = 0;
+        uint16_t logical_page = 0;
+    };
+    uint16_t ems_frame_seg = 0xE000;
+    EmsSlot ems_slots[4];
 };
 
 static AutomationState g;
@@ -572,6 +581,28 @@ static void perform_memory_dump(const std::string& name, PhysPt start_phys, uint
         uint16_t seg = phys_readw(static_cast<PhysPt>(iv * 4 + 2));
         map << "INT" << std::setw(2) << iv << "=" << std::setw(4) << seg << ":" << std::setw(4) << off;
         if ((iv % 4) == 3) map << "\n"; else map << "  ";
+    }
+
+    map << "\n[EMS_MAP]\n";
+    map << "FRAME=0x" << std::setw(4) << g.ems_frame_seg << "\n";
+    for (int s = 0; s < 4; ++s) {
+        if (g.ems_slots[s].mapped) {
+            map << "SLOT=" << std::dec << s
+                << " HANDLE=" << g.ems_slots[s].handle
+                << " LOGICAL=" << g.ems_slots[s].logical_page << "\n";
+            std::string ep_name = name + ".ems_h" + std::to_string(g.ems_slots[s].handle)
+                                + "_p" + std::to_string(g.ems_slots[s].logical_page) + ".bin";
+            std::ofstream eofs(join_path(g.dir, ep_name), std::ios::binary | std::ios::trunc);
+            if (eofs) {
+                PhysPt ep_phys = (static_cast<PhysPt>(g.ems_frame_seg) << 4) + static_cast<PhysPt>(s * 0x4000);
+                std::vector<uint8_t> ebuf(0x4000);
+                for (uint32_t k = 0; k < 0x4000; ++k) {
+                    ebuf[k] = phys_readb(ep_phys + k);
+                }
+                eofs.write(reinterpret_cast<const char*>(ebuf.data()), static_cast<std::streamsize>(ebuf.size()));
+                eofs.flush();
+            }
+        }
     }
 
     std::ofstream mofs(join_path(g.dir, name + ".map.txt"), std::ios::binary | std::ios::trunc);
@@ -1115,5 +1146,56 @@ void AUTOMATION_NoteInt21(void) {
                 g.dumpon.armed = false;
             }
         }
+    }
+}
+
+void AUTOMATION_NoteInt67(void) {
+    if (!g.active || g.finished) return;
+
+    uint8_t ah = reg_ah;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1) << "emu=" << now_emu_ms();
+
+    if (ah == 0x41) {
+        /* Get Page Frame Segment */
+        oss << " op=get_frame frame=0x" << std::hex << std::uppercase << std::setw(4) << std::setfill('0') << g.ems_frame_seg;
+        append_line("ems.log", oss.str());
+    } else if (ah == 0x43) {
+        /* Allocate Pages (BX = count) */
+        oss << " op=alloc pages=" << std::dec << reg_bx;
+        append_line("ems.log", oss.str());
+    } else if (ah == 0x44) {
+        /* Map Logical Page BX of Handle DX into Physical Page AL (0..3) */
+        uint8_t slot = reg_al;
+        uint16_t logical = reg_bx;
+        uint16_t handle = reg_dx;
+        if (slot < 4) {
+            if (logical == 0xFFFF) {
+                g.ems_slots[slot].mapped = false;
+            } else {
+                g.ems_slots[slot].mapped = true;
+                g.ems_slots[slot].handle = handle;
+                g.ems_slots[slot].logical_page = logical;
+            }
+        }
+        oss << " op=map handle=" << std::dec << handle
+            << " logical=" << logical
+            << " phys=" << static_cast<unsigned>(slot)
+            << " frame=0x" << std::hex << std::uppercase << std::setw(4) << std::setfill('0') << g.ems_frame_seg;
+        append_line("ems.log", oss.str());
+    } else if (ah == 0x45) {
+        /* Deallocate Handle DX */
+        uint16_t handle = reg_dx;
+        for (int s = 0; s < 4; ++s) {
+            if (g.ems_slots[s].mapped && g.ems_slots[s].handle == handle) {
+                g.ems_slots[s].mapped = false;
+            }
+        }
+        oss << " op=free handle=" << std::dec << handle;
+        append_line("ems.log", oss.str());
+    } else if (ah == 0x50) {
+        /* Map/Unmap Multiple Handle Pages (AL=0/1, CX=count, DX=handle) */
+        oss << " op=map_multi handle=" << std::dec << reg_dx << " count=" << reg_cx;
+        append_line("ems.log", oss.str());
     }
 }

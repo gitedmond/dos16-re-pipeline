@@ -21,5 +21,6 @@
 void AUTOMATION_OnReset(void);
 void AUTOMATION_NoteKbdPollEmpty(void);
 void AUTOMATION_NoteInt21(void);
+void AUTOMATION_NoteInt67(void);
 
 #endif /* DOSBOX_IW_AUTOMATION_H */
