@@ -281,3 +281,96 @@ def test_item2_unreferenced_overlay_segment_inference() -> None:
     assert ovl4.runtime_segment == 0x3500
     assert reports3[4]["method"] == "post_resident_arena"
 
+
+@pytest.mark.parametrize("compiler_name", ["gcc", "clang"])
+def test_item3_native_c_compiler_backend_gcc_and_clang(
+    tmp_path: Path, compiler_name: str, capsys
+) -> None:
+    import json
+    import shutil
+
+    if shutil.which(compiler_name) is None:
+        pytest.skip(f"{compiler_name} not installed")
+
+    from dos16re.cli import main
+    from dos16re.verify.external_oracle import verify_external_oracle
+
+    # 1. Compile and execute our jump-table switch function natively with gcc/clang
+    img = _build_cs_jumptable_program()
+    prog = flatten_program(img)
+    xrefs = build_xref_database(prog)
+    funcs = discover_and_analyze_functions(prog, xrefs)
+    fn = next(iter(funcs.values()))
+    dec = decompile_function(prog, xrefs, funcs, fn)
+
+    def _switch_harness(ev, inp):
+        return {"res": int(ev.call(fn.name, [inp["x"]]))}
+
+    cases = [
+        {"id": "c1", "input": {"x": 1}, "expected": {"res": 10}},
+        {"id": "c2", "input": {"x": 2}, "expected": {"res": 20}},
+        {"id": "c3", "input": {"x": 3}, "expected": {"res": 30}},
+        {"id": "c4", "input": {"x": 4}, "expected": {"res": 40}},
+        {"id": "def_0", "input": {"x": 0}, "expected": {"res": -1}},
+        {"id": "def_9", "input": {"x": 9}, "expected": {"res": -1}},
+    ]
+    rep = verify_external_oracle(
+        prog,
+        {fn.flat_addr: dec},
+        cases,
+        _switch_harness,
+        backend="native",
+        compiler=compiler_name,
+    )
+    assert rep.passed, f"Native {compiler_name} mismatches: {rep.mismatches}"
+    assert rep.backend == "native"
+    assert compiler_name in (rep.compiler or "")
+
+    # 2. Run real_rtlink corpus + unmodified example_oracle_harness.py through CLI --backend native --no-emu
+    manifest_p = Path("fixtures/generated/real_rtlink/auto_manifest/manifest.json")
+    harness_p = Path("fixtures/example_oracle_harness.py")
+    if manifest_p.exists() and harness_p.exists():
+        cases_p = tmp_path / "oracle_cases.json"
+        cases_p.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "tx_hom_round_up",
+                        "input": {"state_option": 1, "company_code": "HOM", "raw_rate": 10.4995},
+                        "expected": {"rounded_rate": 11, "popup_shown": 1, "exp_rating_flag": 1},
+                    },
+                    {
+                        "id": "tx_std_no_popup",
+                        "input": {"state_option": 1, "company_code": "STD", "raw_rate": 25.5},
+                        "expected": {"rounded_rate": 26, "popup_shown": 0, "exp_rating_flag": 0},
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rc = main(
+            [
+                "--no-emu",
+                "verify",
+                str(manifest_p),
+                "--mode",
+                "external-oracle",
+                "--oracle-cases",
+                str(cases_p),
+                "--harness",
+                str(harness_p),
+                "--backend",
+                "native",
+                "--compiler",
+                compiler_name,
+                "--json",
+            ]
+        )
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0, out
+        assert out["ok"] is True
+        assert out["data"]["backend"] == "native"
+        assert out["data"]["passed"] is True
+        assert out["data"]["passed_cases"] == 2
+
+

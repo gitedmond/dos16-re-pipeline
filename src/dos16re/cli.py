@@ -481,7 +481,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             raise ValueError("--mode external-oracle requires both --oracle-cases <cases.json> and --harness <harness.py>")
         cases = load_external_oracle_cases(args.oracle_cases)
         harness_fn = load_harness_callable(args.harness)
-        rep = verify_external_oracle(program, decompiled, cases, harness_fn)
+        rep = verify_external_oracle(
+            program,
+            decompiled,
+            cases,
+            harness_fn,
+            backend=getattr(args, "backend", "python"),
+            compiler=getattr(args, "compiler", None),
+        )
         if args.json:
             print(json.dumps({"schema_version": 1, "ok": True, "command": "verify", "data": rep.to_dict()}, indent=2))
         else:
@@ -1036,6 +1043,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--seed", type=int, default=1988, help="PRNG seed for auto-generated test cases")
     p_ver.add_argument("--oracle-cases", default=None, help="JSON file of captured real-app (input, expected) pairs (external-oracle mode)")
     p_ver.add_argument("--harness", default=None, help="Python harness file defining run_case(evaluator, case_input) -> dict")
+    p_ver.add_argument("--backend", choices=["python", "native"], default="python", help="External-oracle execution backend: python (CEvaluator) or native (gcc/clang)")
+    p_ver.add_argument("--compiler", default="auto", help="Native C compiler for --backend native (auto, gcc, clang, or path)")
     p_ver.add_argument("--json", action="store_true", help="Output JSON")
     p_ver.set_defaults(func_handler=_cmd_verify)
 
