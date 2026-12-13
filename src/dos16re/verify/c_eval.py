@@ -428,7 +428,10 @@ class CEvaluator:
         for src in c_sources:
             parsed = CParser(tokenize_c(src)).parse_all_functions()
             self.functions.update(parsed)
-        self.data_mem = bytearray(data_memory if data_memory else b"\x00" * 4096)
+        buf = bytearray(data_memory if data_memory else b"")
+        if len(buf) < 65536:
+            buf.extend(b"\x00" * (65536 - len(buf)))
+        self.data_mem = buf
         self.stack_mem = bytearray(stack_memory if stack_memory is not None else b"\x00" * 65536)
         self._bp_cursor = 0x7F00
         self.steps = 0
@@ -826,6 +829,10 @@ class CEvaluator:
             if l1 != l2:
                 return 0
             return 1 if self.data_mem[p1 + 1 : p1 + 1 + l1] == self.data_mem[p2 + 1 : p2 + 1 + l2] else 0
+
+        # DOS / BIOS interrupt wrappers (no-op side-effect stubs during C evaluation)
+        if name.startswith("dos_int_"):
+            return 0
 
         # User-defined decompiled C function call (including cross-overlay calls!)
         if name in self.functions:

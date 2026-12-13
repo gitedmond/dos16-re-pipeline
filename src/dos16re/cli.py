@@ -35,7 +35,14 @@ from dos16re.query import (
     query_who_writes,
 )
 from dos16re.runtime_cfg import EmulationUnavailableError, set_no_emu
-from dos16re.verify import TestVector, verify_function_differential
+from dos16re.verify import (
+    TestVector,
+    fuzz_function_against_oracle,
+    load_external_oracle_cases,
+    load_harness_callable,
+    verify_external_oracle,
+    verify_function_differential,
+)
 
 
 def _load_pipeline(
@@ -314,6 +321,21 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         overlay_file=args.overlay_file,
     )
     decompiled = decompile_program(program, xref_db, functions, style="c", sig_matcher=matcher)
+
+    if args.mode == "external-oracle":
+        if not args.oracle_cases or not args.harness:
+            raise ValueError("--mode external-oracle requires both --oracle-cases <cases.json> and --harness <harness.py>")
+        cases = load_external_oracle_cases(args.oracle_cases)
+        harness_fn = load_harness_callable(args.harness)
+        rep = verify_external_oracle(program, decompiled, cases, harness_fn)
+        if args.json:
+            print(json.dumps({"schema_version": 1, "ok": True, "command": "verify", "data": rep.to_dict()}, indent=2))
+        else:
+            print(f"External oracle verification: {rep.passed_cases}/{rep.total_cases} cases passed (passed={rep.passed})")
+            for m in rep.mismatches[:5]:
+                print(f"  [MISMATCH] {m['case_id']}: {m['diffs']}")
+        return 0 if rep.passed else 1
+
     custom_vectors = _load_vectors_json(args.vectors) if args.vectors else {}
 
     targets: list[FunctionInfo] = []
@@ -324,7 +346,6 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             return 1
         targets = [fn]
     else:
-        # Verify all non-runtime, non-nested-inner user functions by default
         targets = [
             functions[a]
             for a in sorted(functions.keys())
@@ -344,6 +365,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {
+                    "schema_version": 1,
+                    "ok": True,
+                    "command": "verify",
+                    "verification_kind": "decompiler_fidelity",
                     "all_passed": all_passed,
                     "functions_verified": len(reports),
                     "reports": [r.to_dict() for r in reports],
@@ -352,17 +377,49 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             )
         )
     else:
+        print("Decompiler fidelity check (emitted C vs. Unicorn 16-bit execution; proves lifting fidelity, not business correctness):")
         for r in reports:
             tag = "PASS" if r.passed else "FAIL"
-            print(f"[{tag}] {r.func_name:30s} ({r.passed_cases}/{r.total_cases} cases)")
+            trap_note = f", {r.trapped_cases} trapped" if r.trapped_cases else ""
+            print(f"[{tag}] {r.func_name:30s} ({r.passed_cases}/{r.total_cases} cases{trap_note})")
             if not r.passed:
                 for m in r.mismatches[:3]:
                     print(f"       mismatch: {m}")
         total_p = sum(r.passed_cases for r in reports)
         total_c = sum(r.total_cases for r in reports)
-        print(f"\nVerified {len(reports)} functions: {total_p}/{total_c} cases passed (all_passed={all_passed})")
+        print(f"\nDecompiler fidelity verified {len(reports)} functions: {total_p}/{total_c} cases passed (all_passed={all_passed})")
 
     return 0 if all_passed else 1
+
+
+def _cmd_fuzz(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    decompiled = decompile_program(program, xref_db, functions, style="c", sig_matcher=matcher)
+    fn = _resolve_func_selector(args.func, functions)
+    if fn is None:
+        raise ValueError(f"Function {args.func!r} not found")
+    rep = fuzz_function_against_oracle(
+        program,
+        decompiled,
+        fn.flat_addr,
+        trials=args.trials,
+        seed=args.seed,
+    )
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "fuzz", "data": rep.to_dict()}, indent=2))
+    else:
+        status = "FAIL" if rep.failed else "PASS"
+        print(f"[{status}] fuzz {rep.func_name}: {rep.passed_trials}/{rep.trials_run} trials passed ({rep.trapped_trials} INT 75h traps matched)")
+        if rep.failed:
+            print(f"  Original counterexample: {rep.original_counterexample}")
+            print(f"  Shrunk counterexample ({rep.shrink_steps} steps): {rep.shrunk_counterexample}")
+    return 1 if rep.failed else 0
 
 
 def _cmd_build_manifest(args: argparse.Namespace) -> int:
@@ -655,14 +712,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--out", default=None, help="Output file (with --func) or directory (batch mode)")
     p_dec.set_defaults(func_handler=_cmd_decompile)
 
-    p_ver = sub.add_parser("verify", help="Run differential verification comparing emitted C code against the 16-bit Unicorn oracle")
+    p_ver = sub.add_parser("verify", help="Verify decompiler fidelity (vs Unicorn) or external oracle (real-app I/O captures)")
     _add_common(p_ver)
-    p_ver.add_argument("--func", default=None, help="Verify a single function by name or flat address")
-    p_ver.add_argument("--vectors", default=None, help="Optional JSON file of explicit test vectors")
+    p_ver.add_argument("--mode", choices=["fidelity", "external-oracle"], default="fidelity", help="Verification mode (default: fidelity)")
+    p_ver.add_argument("--func", default=None, help="Verify a single function by name or flat address (fidelity mode)")
+    p_ver.add_argument("--vectors", default=None, help="Optional JSON file of explicit test vectors (fidelity mode)")
     p_ver.add_argument("--cases", type=int, default=6, help="Number of auto-generated test cases per function (default: 6)")
     p_ver.add_argument("--seed", type=int, default=1988, help="PRNG seed for auto-generated test cases")
+    p_ver.add_argument("--oracle-cases", default=None, help="JSON file of captured real-app (input, expected) pairs (external-oracle mode)")
+    p_ver.add_argument("--harness", default=None, help="Python harness file defining run_case(evaluator, case_input) -> dict")
     p_ver.add_argument("--json", action="store_true", help="Output JSON")
     p_ver.set_defaults(func_handler=_cmd_verify)
+
+    p_fz = sub.add_parser("fuzz", help="Property-based fuzz a lifted function against Unicorn (including denormals & shrinking)")
+    _add_common(p_fz)
+    p_fz.add_argument("--func", required=True, help="Function name or flat address to fuzz")
+    p_fz.add_argument("--trials", type=int, default=30, help="Number of fuzz trials (default: 30)")
+    p_fz.add_argument("--seed", type=int, default=1988, help="PRNG seed")
+    p_fz.add_argument("--json", action="store_true", help="Output JSON")
+    p_fz.set_defaults(func_handler=_cmd_fuzz)
 
     p_bm = sub.add_parser("build-manifest", help="Auto-generate manifest.json from raw 1 MB DOSBox-X memory dumps + .EXE/.RTL")
     p_bm.add_argument("--no-emu", action="store_true", default=argparse.SUPPRESS)

@@ -127,6 +127,15 @@ def structure_cfg(ir_func: IRFunction) -> StructNode:
             if not isinstance(st, (CondJump, Jump))
         ]
 
+    def _emit_arm(arm_addr: int, arm_stop: set[int], outer_stop: set[int], *, loop_exit: int | None, loop_header: int | None) -> StructNode:
+        """Emit one branch arm; if it jumps directly to an *outer* stop_at target (early exit), inline short return tail."""
+        if arm_addr in outer_stop:
+            tail = _try_inline_return_tail(arm_addr, blocks)
+            if tail is not None:
+                return tail
+            return GotoNode(arm_addr)
+        return _emit_region(arm_addr, arm_stop, loop_exit=loop_exit, loop_header=loop_header)
+
     def _emit_region(
         start_addr: int,
         stop_at: set[int],
@@ -259,24 +268,24 @@ def structure_cfg(ir_func: IRFunction) -> StructNode:
                 merge = _find_merge_point(t_addr, f_addr, blocks, pos_map, stop_at)
 
                 if merge == f_addr:
-                    then_node = _emit_region(t_addr, stop_at | {f_addr}, loop_exit=loop_exit, loop_header=loop_header)
+                    then_node = _emit_arm(t_addr, stop_at | {f_addr}, stop_at, loop_exit=loop_exit, loop_header=loop_header)
                     seq.append(IfNode(cond=last.cond, then_body=then_node, else_body=None))
                     cur = f_addr
                     continue
                 elif merge == t_addr:
-                    then_node = _emit_region(f_addr, stop_at | {t_addr}, loop_exit=loop_exit, loop_header=loop_header)
+                    then_node = _emit_arm(f_addr, stop_at | {t_addr}, stop_at, loop_exit=loop_exit, loop_header=loop_header)
                     seq.append(IfNode(cond=negate_cond(last.cond), then_body=then_node, else_body=None))
                     cur = t_addr
                     continue
                 elif merge is not None:
-                    then_node = _emit_region(t_addr, stop_at | {merge}, loop_exit=loop_exit, loop_header=loop_header)
-                    else_node = _emit_region(f_addr, stop_at | {merge}, loop_exit=loop_exit, loop_header=loop_header)
+                    then_node = _emit_arm(t_addr, stop_at | {merge}, stop_at, loop_exit=loop_exit, loop_header=loop_header)
+                    else_node = _emit_arm(f_addr, stop_at | {merge}, stop_at, loop_exit=loop_exit, loop_header=loop_header)
                     seq.append(IfNode(cond=last.cond, then_body=then_node, else_body=else_node))
                     cur = merge
                     continue
                 else:
-                    then_node = _emit_region(t_addr, stop_at, loop_exit=loop_exit, loop_header=loop_header)
-                    else_node = _emit_region(f_addr, stop_at, loop_exit=loop_exit, loop_header=loop_header)
+                    then_node = _emit_arm(t_addr, stop_at, stop_at, loop_exit=loop_exit, loop_header=loop_header)
+                    else_node = _emit_arm(f_addr, stop_at, stop_at, loop_exit=loop_exit, loop_header=loop_header)
                     seq.append(IfNode(cond=last.cond, then_body=then_node, else_body=else_node))
                     break
 
@@ -305,6 +314,30 @@ def structure_cfg(ir_func: IRFunction) -> StructNode:
         return SeqNode(all_nodes)
 
     return root
+
+
+def _try_inline_return_tail(start: int, blocks: dict[int, BasicBlock]) -> StructNode | None:
+    """If `start` is a short straight-line tail (<= 2 blocks, <= 4 stmts) ending in Return, return its SeqNode."""
+    nodes: list[StructNode] = []
+    cur: int | None = start
+    seen: set[int] = set()
+    while cur is not None and len(seen) < 3:
+        if cur in seen or cur not in blocks:
+            return None
+        seen.add(cur)
+        bb = blocks[cur]
+        if bb.stmts and isinstance(bb.stmts[-1], CondJump):
+            return None
+        for st in bb.stmts:
+            if not isinstance(st, (CondJump, Jump)):
+                nodes.append(StmtNode(st))
+        if bb.is_return:
+            return SeqNode(nodes) if len(nodes) != 1 else nodes[0]
+        if len(bb.succs) == 1:
+            cur = bb.succs[0]
+        else:
+            return None
+    return None
 
 
 def _is_do_while_loop(header: int, blocks: dict[int, BasicBlock], pos_map: dict[int, int]) -> bool:
