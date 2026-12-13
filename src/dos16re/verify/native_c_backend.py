@@ -19,7 +19,7 @@ from typing import Any
 
 
 _FUNC_SIG_RE = re.compile(
-    r"^(void|int8_t|uint8_t|int16_t|uint16_t|int32_t|uint32_t|float|double|void\*)\s+"
+    r"^[ \t]*(void|int8_t|uint8_t|int16_t|uint16_t|int32_t|uint32_t|float|double|void\*)\s+"
     r"([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*\{",
     re.MULTILINE,
 )
@@ -171,6 +171,61 @@ static inline int16_t round_decimal_half_up_bias(double x, double scale, double 
 }
 static inline int16_t round_half_up(double x) { return (int16_t)floor(x + 0.5); }
 
+static inline double real48_to_f64(int32_t addr) {
+    uint16_t a = (uint16_t)addr;
+    uint8_t exp = dos16_data_mem[a];
+    if (exp == 0) return 0.0;
+    double sign = (dos16_data_mem[(uint16_t)(a + 5)] & 0x80) ? -1.0 : 1.0;
+    uint64_t mant = ((uint64_t)(dos16_data_mem[(uint16_t)(a + 5)] & 0x7F) << 32)
+                  | ((uint64_t)dos16_data_mem[(uint16_t)(a + 4)] << 24)
+                  | ((uint64_t)dos16_data_mem[(uint16_t)(a + 3)] << 16)
+                  | ((uint64_t)dos16_data_mem[(uint16_t)(a + 2)] << 8)
+                  | (uint64_t)dos16_data_mem[(uint16_t)(a + 1)];
+    double frac = 1.0 + ((double)mant / (double)(1ULL << 39));
+    return sign * ldexp(frac, (int)exp - 129);
+}
+static inline double mbf32_to_f64(int32_t addr) {
+    uint16_t a = (uint16_t)addr;
+    uint8_t exp = dos16_data_mem[(uint16_t)(a + 3)];
+    if (exp == 0) return 0.0;
+    double sign = (dos16_data_mem[(uint16_t)(a + 2)] & 0x80) ? -1.0 : 1.0;
+    uint32_t mant = ((uint32_t)(dos16_data_mem[(uint16_t)(a + 2)] & 0x7F) << 16)
+                  | ((uint32_t)dos16_data_mem[(uint16_t)(a + 1)] << 8)
+                  | (uint32_t)dos16_data_mem[a];
+    double frac = 1.0 + ((double)mant / (double)(1U << 23));
+    return sign * ldexp(frac, (int)exp - 129);
+}
+static inline double mbf64_to_f64(int32_t addr) {
+    uint16_t a = (uint16_t)addr;
+    uint8_t exp = dos16_data_mem[(uint16_t)(a + 7)];
+    if (exp == 0) return 0.0;
+    double sign = (dos16_data_mem[(uint16_t)(a + 6)] & 0x80) ? -1.0 : 1.0;
+    uint64_t mant = (uint64_t)(dos16_data_mem[(uint16_t)(a + 6)] & 0x7F);
+    for (int i = 5; i >= 0; --i) mant = (mant << 8) | dos16_data_mem[(uint16_t)(a + i)];
+    double frac = 1.0 + ((double)mant / (double)(1ULL << 55));
+    return sign * ldexp(frac, (int)exp - 129);
+}
+static inline int32_t bcd_to_i32(int32_t addr, int32_t nbytes) {
+    uint16_t a = (uint16_t)addr;
+    int32_t val = 0;
+    int neg = 0;
+    for (int i = 0; i < nbytes; ++i) {
+        uint8_t b = dos16_data_mem[(uint16_t)(a + i)];
+        uint8_t hi = (b >> 4) & 0xF;
+        uint8_t lo = b & 0xF;
+        val = val * 10 + (int32_t)hi;
+        if (i == nbytes - 1 && (lo == 0xC || lo == 0xD || lo == 0xF)) {
+            neg = (lo == 0xD);
+        } else {
+            val = val * 10 + (int32_t)lo;
+        }
+    }
+    return neg ? -val : val;
+}
+static inline int16_t dos_date_year(int32_t word) { return (int16_t)(((word >> 9) & 0x7F) + 1980); }
+static inline int16_t dos_date_month(int32_t word) { return (int16_t)((word >> 5) & 0x0F); }
+static inline int16_t dos_date_day(int32_t word) { return (int16_t)(word & 0x1F); }
+
 static inline void dos_int_21h(int32_t ax, int32_t dx) { (void)ax; (void)dx; }
 static inline void dos_int_10h(int32_t ax, int32_t dx) { (void)ax; (void)dx; }
 static inline void dos_int_16h(int32_t ax, int32_t dx) { (void)ax; (void)dx; }
@@ -260,8 +315,10 @@ def build_native_c_unit(c_sources: list[str]) -> tuple[str, dict[str, tuple[str,
         "make_u32", "r4_add", "r4_sub", "r4_mul", "r4_div", "pascal_round_r4", "r4_cmp",
         "lstr_len", "lstr_eq", "lstr_cmp", "pas_set_in",
         "pascal_trunc_f64", "round_half_up_bias", "round_decimal_half_up_bias", "round_half_up",
+        "real48_to_f64", "mbf32_to_f64", "mbf64_to_f64", "bcd_to_i32",
+        "dos_date_year", "dos_date_month", "dos_date_day",
         "dos_int_21h", "dos_int_10h", "dos_int_16h", "ms_pascal_fpu_r4", "ms_pascal_fpu_r8",
-        "trunc", "floor", "memcpy",
+        "trunc", "floor", "ldexp", "memcpy",
     } | _C_KEYWORDS
 
     # Forward-declare all lifted functions

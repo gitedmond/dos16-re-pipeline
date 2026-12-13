@@ -47,6 +47,13 @@ _RUNTIME_OP_FORMAT_C = {
     "idiom_round_0501": "round_half_up_bias({0}, {1})",
     "idiom_round_scaled_05001": "round_decimal_half_up_bias({0}, {1}, {2})",
     "idiom_round_05": "round_half_up({0})",
+    "real48_to_f64": "real48_to_f64({0})",
+    "mbf32_to_f64": "mbf32_to_f64({0})",
+    "mbf64_to_f64": "mbf64_to_f64({0})",
+    "bcd_to_i32": "bcd_to_i32({0}, {1})",
+    "dos_date_year": "dos_date_year({0})",
+    "dos_date_month": "dos_date_month({0})",
+    "dos_date_day": "dos_date_day({0})",
 }
 
 

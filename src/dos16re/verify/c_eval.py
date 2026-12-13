@@ -768,6 +768,29 @@ class CEvaluator:
             if byte_idx < len(self.data_mem):
                 return 1 if (self.data_mem[byte_idx] & (1 << (elem & 7))) else 0
             return 0
+        if name == "real48_to_f64":
+            from dos16re.abi.legacy_numeric import real48_to_float
+            off = _to_u16(int(args[0]))
+            return real48_to_float(bytes(self.data_mem[off : off + 6]))
+        if name == "mbf32_to_f64":
+            from dos16re.abi.legacy_numeric import mbf32_to_float
+            off = _to_u16(int(args[0]))
+            return mbf32_to_float(bytes(self.data_mem[off : off + 4]))
+        if name == "mbf64_to_f64":
+            from dos16re.abi.legacy_numeric import mbf64_to_float
+            off = _to_u16(int(args[0]))
+            return mbf64_to_float(bytes(self.data_mem[off : off + 8]))
+        if name == "bcd_to_i32":
+            from dos16re.abi.legacy_numeric import bcd_to_decimal
+            off = _to_u16(int(args[0]))
+            nbytes = int(args[1])
+            return int(bcd_to_decimal(bytes(self.data_mem[off : off + nbytes])))
+        if name == "dos_date_year":
+            return ((int(args[0]) >> 9) & 0x7F) + 1980
+        if name == "dos_date_month":
+            return (int(args[0]) >> 5) & 0x0F
+        if name == "dos_date_day":
+            return int(args[0]) & 0x1F
         if name == "mem_write_u8":
             off = _to_u16(int(args[0]))
             if off < len(self.data_mem):
