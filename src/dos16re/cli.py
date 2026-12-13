@@ -17,6 +17,7 @@ from dos16re.export import export_ghidra_bundle
 from dos16re.flatten import build_xref_database, flatten_program
 from dos16re.ingest import load_target
 from dos16re.models import FunctionInfo
+from dos16re.runtime_cfg import EmulationUnavailableError, set_no_emu
 from dos16re.verify import TestVector, verify_function_differential
 
 
@@ -371,13 +372,19 @@ def build_parser() -> argparse.ArgumentParser:
         prog="dos16re",
         description="16-bit DOS + RTLink Overlay + 1988 Microsoft Pascal Reverse-Engineering & Decompilation Pipeline",
     )
+    parser.add_argument(
+        "--no-emu",
+        action="store_true",
+        help="Disable native emulation/disassembly wheels (Unicorn/Capstone); run pure-Python static stages only",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     def _add_common(p: argparse.ArgumentParser) -> None:
         p.add_argument("target", help="Path to 16-bit DOS .EXE or live dump manifest .JSON")
-        p.add_argument("--overlay-file", default=None, help="Optional companion .OVL/.OVR overlay file")
+        p.add_argument("--no-emu", action="store_true", default=argparse.SUPPRESS, help="Run pure-Python static stages without native wheels")
+        p.add_argument("--overlay-file", default=None, help="Optional companion .OVL/.OVR/.RTL overlay file")
         p.add_argument("--thunk-patterns", default=None, help="Optional YAML/JSON custom RTLink thunk patterns")
-        p.add_argument("--trace", default=None, help="Optional dynamic execution trace JSON (DOSBox-X / Unicorn)")
+        p.add_argument("--trace", default=None, help="Optional dynamic execution trace JSON/JSONL (DOSBox-X / Unicorn)")
         p.add_argument("--sigs", default=None, help="Optional extra MS Pascal runtime helper signature YAML/JSON")
 
     p_ins = sub.add_parser("inspect", help="Inspect DOS MZ/dump structure, overlays, thunks, and Pascal functions")
@@ -428,7 +435,28 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func_handler(args))
+    if getattr(args, "no_emu", False):
+        set_no_emu(True)
+    try:
+        return int(args.func_handler(args))
+    except EmulationUnavailableError as exc:
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "ok": False,
+                        "error": {"code": "emulation_unavailable", "message": str(exc)},
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if getattr(args, "no_emu", False):
+            set_no_emu(False)
 
 
 if __name__ == "__main__":

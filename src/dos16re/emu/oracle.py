@@ -8,37 +8,10 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any
 
-from capstone import CS_ARCH_X86, CS_MODE_16, Cs
-from unicorn import (
-    UC_ARCH_X86,
-    UC_HOOK_CODE,
-    UC_HOOK_INTR,
-    UC_HOOK_MEM_READ,
-    UC_HOOK_MEM_WRITE,
-    UC_MEM_WRITE,
-    UC_MODE_16,
-    UC_PROT_ALL,
-    Uc,
-)
-from unicorn.x86_const import (
-    UC_X86_REG_AX,
-    UC_X86_REG_BP,
-    UC_X86_REG_BX,
-    UC_X86_REG_CS,
-    UC_X86_REG_CX,
-    UC_X86_REG_DI,
-    UC_X86_REG_DS,
-    UC_X86_REG_DX,
-    UC_X86_REG_EFLAGS,
-    UC_X86_REG_ES,
-    UC_X86_REG_IP,
-    UC_X86_REG_SI,
-    UC_X86_REG_SP,
-    UC_X86_REG_SS,
-)
-
+from dos16re.disasm16 import disasm_one_16
 from dos16re.flatten.flattener import FlattenedProgram
 from dos16re.models import TraceEvent, TraceMemAccess
+from dos16re.runtime_cfg import EmulationUnavailableError, has_unicorn, is_no_emu
 
 _MEM_SIZE = 0x10_0000  # 1 MiB 8086 real-mode address space
 _STACK_SEG = 0x5000
@@ -85,7 +58,6 @@ class Dos16Oracle:
 
     def __init__(self, program: FlattenedProgram) -> None:
         self.program = program
-        self._cs = Cs(CS_ARCH_X86, CS_MODE_16)
 
     def call_function(
         self,
@@ -103,6 +75,41 @@ class Dos16Oracle:
         `args`: list of `(value, byte_size)` pushed LEFT-TO-RIGHT (MS Pascal convention).
                 `byte_size` may be 2 (16-bit word), 4 (32-bit dword/REAL4), or 8 (64-bit REAL8).
         """
+        if is_no_emu() or not has_unicorn():
+            raise EmulationUnavailableError(
+                "Emulation is disabled (--no-emu) or the unicorn native wheel is not installed. "
+                "Static commands (inspect, flatten, xrefs, decompile, who-writes, reachable, gate, "
+                "strings, export-ghidra, report) work without Unicorn."
+            )
+
+        from unicorn import (
+            UC_ARCH_X86,
+            UC_HOOK_CODE,
+            UC_HOOK_INTR,
+            UC_HOOK_MEM_READ,
+            UC_HOOK_MEM_WRITE,
+            UC_MEM_WRITE,
+            UC_MODE_16,
+            UC_PROT_ALL,
+            Uc,
+        )
+        from unicorn.x86_const import (
+            UC_X86_REG_AX,
+            UC_X86_REG_BP,
+            UC_X86_REG_BX,
+            UC_X86_REG_CS,
+            UC_X86_REG_CX,
+            UC_X86_REG_DI,
+            UC_X86_REG_DS,
+            UC_X86_REG_DX,
+            UC_X86_REG_EFLAGS,
+            UC_X86_REG_ES,
+            UC_X86_REG_IP,
+            UC_X86_REG_SI,
+            UC_X86_REG_SP,
+            UC_X86_REG_SS,
+        )
+
         reg = self.program.region_for_flat_addr(func_flat_addr)
         if reg is None or reg.kind == "data":
             raise ValueError(f"Address 0x{func_flat_addr:08X} is not in an executable region")
@@ -393,9 +400,9 @@ class Dos16Oracle:
                 cs_v = u.reg_read(UC_X86_REG_CS) & 0xFFFF
                 ip_v = u.reg_read(UC_X86_REG_IP) & 0xFFFF
                 raw_b = bytes(u.mem_read(address, min(size, 15)))
-                dec = list(self._cs.disasm(raw_b, ip_v, count=1))
-                mnem = dec[0].mnemonic.lower() if dec else ""
-                op_s = dec[0].op_str if dec else ""
+                dec = disasm_one_16(raw_b, 0, detail=False)
+                mnem = dec.mnemonic
+                op_s = dec.op_str
                 last_pc_info[0] = (active_overlay_id[0], cs_v, ip_v, mnem, op_s)
                 traces.append(
                     TraceEvent(

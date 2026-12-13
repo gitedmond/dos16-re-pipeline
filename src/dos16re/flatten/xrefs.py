@@ -6,9 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from capstone import CS_ARCH_X86, CS_MODE_16, Cs
-from capstone.x86 import X86_OP_IMM, X86_OP_MEM
-
+from dos16re.disasm16 import disasm_one_16
 from dos16re.flatten.flattener import FlattenedProgram
 from dos16re.models import FlatRegion, XRef
 
@@ -160,10 +158,7 @@ def discover_strings(data_region: FlatRegion, min_len: int = 2) -> dict[int, Dis
 
 
 def disassemble_region(program: FlattenedProgram, region: FlatRegion) -> list[DisasmInsn]:
-    """Disassemble a 16-bit code region while cleanly handling RTLink thunk stubs & inline INT 3Fh."""
-    md = Cs(CS_ARCH_X86, CS_MODE_16)
-    md.detail = False
-
+    """Disassemble a 16-bit code region while cleanly handling RTLink thunk stubs, INT 3Fh, and INT 34h-3Dh FPU."""
     code = region.data
     insns: list[DisasmInsn] = []
     pos = 0
@@ -204,25 +199,21 @@ def disassemble_region(program: FlattenedProgram, region: FlatRegion) -> list[Di
                 pos += 5
                 continue
 
-        # Decode a single 16-bit instruction at `pos`
-        decoded = list(md.disasm(code[pos : min(n, pos + 16)], pos, count=1))
-        if not decoded:
-            pos += 1
-            continue
-        ci = decoded[0]
+        # Decode a single 16-bit instruction (Capstone or pure-Python fallback in --no-emu mode)
+        dec = disasm_one_16(code, pos, detail=False)
         insns.append(
             DisasmInsn(
                 flat_addr=region.flat_base + pos,
                 region_id=region.region_id,
                 overlay_id=region.overlay_id,
                 offset=pos,
-                size=ci.size,
-                mnemonic=ci.mnemonic.lower(),
-                op_str=ci.op_str,
-                raw_bytes=bytes(ci.bytes),
+                size=dec.size,
+                mnemonic=dec.mnemonic,
+                op_str=dec.op_str,
+                raw_bytes=dec.raw_bytes,
             )
         )
-        pos += ci.size
+        pos += max(1, dec.size)
 
     return insns
 
@@ -242,9 +233,6 @@ def build_xref_database(program: FlattenedProgram) -> XRefDatabase:
     db = XRefDatabase(program=program)
     db.strings = discover_strings(program.data_region)
     string_by_data_off = {s.data_offset: s for s in db.strings.values()}
-
-    md_detail = Cs(CS_ARCH_X86, CS_MODE_16)
-    md_detail.detail = True
 
     code_regions = [program.resident_region, *program.overlay_regions.values()]
     for region in code_regions:
@@ -320,16 +308,13 @@ def build_xref_database(program: FlattenedProgram) -> XRefDatabase:
                             db.call_graph.setdefault(insn.flat_addr, set()).add(resolved)
                     continue
 
-            # 3. Data, string, and indirect register-relative XREFs via detailed decode
-            detailed_list = list(md_detail.disasm(insn.raw_bytes, insn.offset, count=1))
-            if not detailed_list:
-                continue
-            d = detailed_list[0]
-            ops = d.operands
+            # 3. Data, string, and indirect register-relative XREFs via unified 16-bit detailed decode
+            dec_d = disasm_one_16(insn.raw_bytes, 0, detail=True)
+            ops = dec_d.operands
 
             # Check immediate references to strings in data segment (e.g., mov si, 0x0040 / push 0x0040)
             for op in ops:
-                if op.type == X86_OP_IMM:
+                if op.kind == "imm" and op.imm is not None:
                     val = op.imm & 0xFFFF
                     if val in string_by_data_off:
                         s = string_by_data_off[val]
@@ -346,7 +331,7 @@ def build_xref_database(program: FlattenedProgram) -> XRefDatabase:
 
             # Check direct memory accesses `[imm16]` and indirect `[di+disp]`/`[si+disp]`/`[bx+disp]`
             for idx, op in enumerate(ops):
-                if op.type != X86_OP_MEM:
+                if op.kind != "mem":
                     continue
                 is_write = idx == 0 and insn.mnemonic in (
                     "mov",
@@ -359,13 +344,17 @@ def build_xref_database(program: FlattenedProgram) -> XRefDatabase:
                     "dec",
                     "stosb",
                     "stosw",
+                    "fst",
+                    "fstp",
+                    "fist",
+                    "fistp",
                 )
-                base_id = op.mem.base
-                index_id = op.mem.index
-                disp = op.mem.disp
+                base_name = op.mem_base
+                index_name = op.mem_index
+                disp = op.mem_disp
 
                 # Direct global offset `[0x0010]`
-                if base_id == 0 and index_id == 0:
+                if not base_name and not index_name:
                     off = disp & 0xFFFF
                     data_flat = program.data_flat_addr(off)
                     if data_flat is not None:
@@ -379,7 +368,7 @@ def build_xref_database(program: FlattenedProgram) -> XRefDatabase:
                                 kind=kind,
                                 from_region=region.region_id,
                                 to_region="data",
-                                note=f"ds:[0x{off:04X}]",
+                                note=f"{op.mem_seg}:[0x{off:04X}]",
                             )
                         )
                 else:
