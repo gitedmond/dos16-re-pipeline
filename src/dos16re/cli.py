@@ -1020,6 +1020,31 @@ def _cmd_recover_schema(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_map_screen(args: argparse.Namespace) -> int:
+    from dos16re.query.screen_map import (
+        map_screen_to_code,
+        parse_capture_screen_and_map,
+        render_screen_map_markdown,
+    )
+
+    _image, program, xrefs, functions, _enrichment, _matcher = _load_pipeline(
+        args.target,
+        trace_path=getattr(args, "trace", None),
+        sigs_path=getattr(args, "sigs", None),
+    )
+    ctx = parse_capture_screen_and_map(args.snap, map_path=args.map)
+    mapping = map_screen_to_code(program, xrefs, functions, ctx)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(render_screen_map_markdown(mapping), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "map-screen", "data": mapping}, indent=2))
+    else:
+        print(render_screen_map_markdown(mapping))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dos16re",
@@ -1147,6 +1172,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rs.add_argument("--out", default=None, help="Optional output directory for generated schema files")
     p_rs.add_argument("--json", action="store_true", help="Output JSON")
     p_rs.set_defaults(func_handler=_cmd_recover_schema)
+
+    p_ms = sub.add_parser("map-screen", help="Map a captured TUI screen snapshot + dump to owning overlays, functions, and DS fields")
+    _add_common(p_ms)
+    p_ms.add_argument("--snap", required=True, help="Path to harness snapshot .txt file")
+    p_ms.add_argument("--map", default=None, help="Optional paired dump .map.txt file with registers/stack")
+    p_ms.add_argument("--out", default=None, help="Optional output Markdown report path")
+    p_ms.add_argument("--json", action="store_true", help="Output JSON")
+    p_ms.set_defaults(func_handler=_cmd_map_screen)
 
     p_ww = sub.add_parser("who-writes", help="Find all static and trace-confirmed instructions that write to <seg:off | DS:off>")
     _add_common(p_ww)
