@@ -34,6 +34,30 @@ def pascal_round_half_away(val: float) -> int:
     return int(math.ceil(val - 0.5))
 
 
+def is_f64_denormal_or_nan(raw8: bytes) -> str | None:
+    """Return 'fpu_denormal' or 'fpu_invalid' if raw IEEE-754 float64 bits represent a denormal or NaN."""
+    bits = struct.unpack("<Q", raw8)[0]
+    exp = (bits >> 52) & 0x7FF
+    frac = bits & 0x000F_FFFF_FFFF_FFFF
+    if exp == 0 and frac != 0:
+        return "fpu_denormal"
+    if exp == 0x7FF and frac != 0:
+        return "fpu_invalid"
+    return None
+
+
+def is_f32_denormal_or_nan(raw4: bytes) -> str | None:
+    """Return 'fpu_denormal' or 'fpu_invalid' if raw IEEE-754 float32 bits represent a denormal or NaN."""
+    bits = struct.unpack("<I", raw4)[0]
+    exp = (bits >> 23) & 0xFF
+    frac = bits & 0x007F_FFFF
+    if exp == 0 and frac != 0:
+        return "fpu_denormal"
+    if exp == 0xFF and frac != 0:
+        return "fpu_invalid"
+    return None
+
+
 @dataclass
 class EmulationResult:
     """Result of executing a 16-bit function on the Unicorn real-mode oracle."""
@@ -51,6 +75,12 @@ class EmulationResult:
     dos_output: list[str] = field(default_factory=list)
     overlays_loaded: list[int] = field(default_factory=list)
     instructions_executed: int = 0
+    trapped: bool = False
+    trap_kind: str | None = None
+    trap_vector: int | None = None
+    trap_pc: str | None = None
+    trap_message: str = ""
+    watch_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 class Dos16Oracle:
@@ -140,8 +170,135 @@ class Dos16Oracle:
         overlays_loaded: list[int] = []
         dos_output: list[str] = []
         traces: list[TraceEvent] = []
+        watch_events: list[dict[str, Any]] = []
+        fpu_stack: list[float] = []
+        trap_state: dict[str, Any] = {
+            "trapped": False,
+            "trap_kind": None,
+            "trap_vector": None,
+            "trap_pc": None,
+            "trap_message": "",
+        }
         insn_count = [0]
         last_pc_info: list[tuple[int | None, int, int, str, str]] = [(None, 0, 0, "", "")]
+
+        def _trigger_fpu_trap(u: Uc, kind: str, cs_v: int, ip_v: int, detail: str) -> None:
+            trap_state["trapped"] = True
+            trap_state["trap_kind"] = kind
+            trap_state["trap_vector"] = 0x75
+            trap_state["trap_pc"] = f"{cs_v:04X}:{ip_v:04X}"
+            trap_state["trap_message"] = (
+                f"this input traps via INT 75h / IRQ13 ({kind}) at {cs_v:04X}:{ip_v:04X}: {detail}"
+            )
+            u.emu_stop()
+
+        def _exec_x87_decoded(u: Uc, dec: Any, cs_v: int, ip_v: int) -> bool:
+            """Execute a decoded x87 instruction on `fpu_stack`, trapping to INT 75h on denormal/invalid."""
+            mnem = dec.mnemonic
+            if mnem in ("fwait", "fnop"):
+                return True
+            if mnem == "fld1":
+                fpu_stack.append(1.0)
+                return True
+            if mnem == "fldz":
+                fpu_stack.append(0.0)
+                return True
+
+            def _resolve_mem_phys(op_obj: Any) -> tuple[int, int]:
+                seg_map = {"ds": UC_X86_REG_DS, "es": UC_X86_REG_ES, "ss": UC_X86_REG_SS, "cs": UC_X86_REG_CS}
+                r_map = {
+                    "bx": UC_X86_REG_BX,
+                    "bp": UC_X86_REG_BP,
+                    "si": UC_X86_REG_SI,
+                    "di": UC_X86_REG_DI,
+                }
+                sv = u.reg_read(seg_map.get(op_obj.mem_seg, UC_X86_REG_DS)) & 0xFFFF
+                off = op_obj.mem_disp
+                if op_obj.mem_base in r_map:
+                    off += u.reg_read(r_map[op_obj.mem_base]) & 0xFFFF
+                if op_obj.mem_index in r_map:
+                    off += u.reg_read(r_map[op_obj.mem_index]) & 0xFFFF
+                off &= 0xFFFF
+                return (sv << 4) + off, off
+
+            def _read_fpu_mem(op_obj: Any) -> float | None:
+                phys, off = _resolve_mem_phys(op_obj)
+                raw = bytes(u.mem_read(phys, op_obj.size))
+                if op_obj.size == 8:
+                    err = is_f64_denormal_or_nan(raw)
+                    if err:
+                        _trigger_fpu_trap(u, err, cs_v, ip_v, f"qword operand at DS:0x{off:04X} ({raw.hex()})")
+                        return None
+                    return struct.unpack("<d", raw)[0]
+                if op_obj.size == 4:
+                    err = is_f32_denormal_or_nan(raw)
+                    if err:
+                        _trigger_fpu_trap(u, err, cs_v, ip_v, f"dword operand at DS:0x{off:04X} ({raw.hex()})")
+                        return None
+                    return float(struct.unpack("<f", raw)[0])
+                if op_obj.size == 2:
+                    return float(struct.unpack("<h", raw)[0])
+                return 0.0
+
+            if mnem in ("fld", "fild") and dec.operands and dec.operands[0].kind == "mem":
+                val = _read_fpu_mem(dec.operands[0])
+                if val is None:
+                    return False
+                fpu_stack.append(val)
+                return True
+
+            if mnem in ("fadd", "fsub", "fmul", "fdiv") and dec.operands and dec.operands[0].kind == "mem":
+                if not fpu_stack:
+                    _trigger_fpu_trap(u, "fpu_invalid", cs_v, ip_v, "x87 stack underflow")
+                    return False
+                rhs = _read_fpu_mem(dec.operands[0])
+                if rhs is None:
+                    return False
+                lhs = fpu_stack[-1]
+                if mnem == "fadd":
+                    res_v = lhs + rhs
+                elif mnem == "fsub":
+                    res_v = lhs - rhs
+                elif mnem == "fmul":
+                    res_v = lhs * rhs
+                else:
+                    if rhs == 0.0:
+                        _trigger_fpu_trap(u, "fpu_div_zero" if lhs != 0.0 else "fpu_invalid", cs_v, ip_v, "division by zero")
+                        return False
+                    res_v = lhs / rhs
+                if math.isnan(res_v) or math.isinf(res_v):
+                    _trigger_fpu_trap(u, "fpu_invalid", cs_v, ip_v, f"invalid FPU result {res_v}")
+                    return False
+                fpu_stack[-1] = res_v
+                return True
+
+            if mnem in ("fist", "fistp", "fst", "fstp") and dec.operands and dec.operands[0].kind == "mem":
+                if not fpu_stack:
+                    _trigger_fpu_trap(u, "fpu_invalid", cs_v, ip_v, "x87 stack underflow on store")
+                    return False
+                val = fpu_stack.pop() if mnem.endswith("p") else fpu_stack[-1]
+                if math.isnan(val) or math.isinf(val):
+                    _trigger_fpu_trap(u, "fpu_invalid", cs_v, ip_v, f"invalid float on {mnem}")
+                    return False
+                op0 = dec.operands[0]
+                phys, _off = _resolve_mem_phys(op0)
+                if mnem in ("fist", "fistp"):
+                    iv = int(math.trunc(val))
+                    if op0.size == 2:
+                        if iv < -32768 or iv > 32767:
+                            _trigger_fpu_trap(u, "fpu_invalid", cs_v, ip_v, f"int16 overflow ({val})")
+                            return False
+                        u.mem_write(phys, struct.pack("<h", iv))
+                    elif op0.size == 4:
+                        u.mem_write(phys, struct.pack("<i", iv))
+                else:
+                    if op0.size == 8:
+                        u.mem_write(phys, struct.pack("<d", val))
+                    elif op0.size == 4:
+                        u.mem_write(phys, struct.pack("<f", val))
+                return True
+
+            return True
 
         max_ovl_size = max((r.size for r in self.program.overlay_regions.values()), default=0)
 
@@ -301,6 +458,23 @@ class Dos16Oracle:
                 u.reg_write(UC_X86_REG_IP, ret_ip)
                 return
 
+            # Unpatched Microsoft x87 emulator interrupts INT 34h..3Dh (when followed by x87 ModR/M, not legacy helper stub)
+            if 0x34 <= intno <= 0x3D:
+                from dos16re.disasm16 import decode_x87_or_int34_3d
+
+                insn_ip = (ip - 2) & 0xFFFF
+                raw_win = bytes(u.mem_read((cs << 4) + insn_ip, 10))
+                dec_x87 = decode_x87_or_int34_3d(raw_win, 0)
+                if dec_x87 is not None and dec_x87.x87_emulator_form == "unpatched_int":
+                    ok = _exec_x87_decoded(u, dec_x87, cs, insn_ip)
+                    if ok:
+                        u.reg_write(UC_X86_REG_IP, (insn_ip + dec_x87.size) & 0xFFFF)
+                    return
+
+            if intno == 0x75:
+                _trigger_fpu_trap(u, "fpu_invalid", cs, (ip - 2) & 0xFFFF, "explicit INT 75h raised")
+                return
+
             if intno == 0x34:
                 # MS Pascal 4-byte REAL (IEEE-754 float32) software helper interrupt
                 subop = u.reg_read(UC_X86_REG_AX) & 0xFF
@@ -416,6 +590,21 @@ class Dos16Oracle:
                     u.reg_write(UC_X86_REG_CS, new_cs)
                     u.reg_write(UC_X86_REG_IP, thunk.target_offset)
                     return
+
+            # Intercept runtime-patched x87 FPU opcodes (`9B D8..DF` / `D8..DF`) so denormal/invalid traps fire INT 75h!
+            first_b = bytes(u.mem_read(address, 2))
+            if (first_b[0] == 0x9B and len(first_b) > 1 and 0xD8 <= first_b[1] <= 0xDF) or (0xD8 <= first_b[0] <= 0xDF):
+                from dos16re.disasm16 import decode_x87_or_int34_3d
+
+                cs_v = u.reg_read(UC_X86_REG_CS) & 0xFFFF
+                ip_v = u.reg_read(UC_X86_REG_IP) & 0xFFFF
+                raw_win = bytes(u.mem_read(address, 10))
+                dec_x87 = decode_x87_or_int34_3d(raw_win, 0)
+                if dec_x87 is not None:
+                    ok = _exec_x87_decoded(u, dec_x87, cs_v, ip_v)
+                    if ok:
+                        u.reg_write(UC_X86_REG_IP, (ip_v + dec_x87.size) & 0xFFFF)
+                    return
             insn_count[0] += 1
             if insn_count[0] > max_insns:
                 u.emu_stop()
@@ -452,10 +641,36 @@ class Dos16Oracle:
 
         uc.hook_add(UC_HOOK_CODE, _hook_code)
 
-        # Memory watchpoint hooks for capturing indirect [di+xx] / [si+xx] / [bx+xx] accesses
+        # Memory watchpoint hooks for capturing BOTH indirect & direct data-segment reads/writes
         if record_trace:
             def _hook_mem(u: Uc, access: int, address: int, size: int, value: int, _user_data: Any) -> None:
                 ovl_id, cs_v, ip_v, mnem, op_s = last_pc_info[0]
+                kind = "write" if access == UC_MEM_WRITE else "read"
+                # Record chronological watch event for every data-segment read/write (for `watch-run`)
+                if data_phys <= address < data_phys + max(len(data_reg.data), 0x4000):
+                    d_off = address - data_phys
+                    if kind == "read":
+                        try:
+                            wval = int.from_bytes(bytes(u.mem_read(address, size)), "little")
+                        except Exception:
+                            wval = 0
+                    else:
+                        wval = value
+                    watch_events.append(
+                        {
+                            "seq": len(watch_events) + 1,
+                            "overlay_id": ovl_id,
+                            "cs": f"0x{cs_v:04X}",
+                            "ip": f"0x{ip_v:04X}",
+                            "op": "w" if kind == "write" else "r",
+                            "seg": f"0x{data_reg.runtime_segment:04X}",
+                            "off": f"0x{d_off:04X}",
+                            "size": size,
+                            "value": wval,
+                            "insn": f"{mnem} {op_s}".strip(),
+                        }
+                    )
+
                 m = _INDIRECT_OP_RE.search(op_s)
                 if not m:
                     return
@@ -548,4 +763,10 @@ class Dos16Oracle:
             dos_output=dos_output,
             overlays_loaded=overlays_loaded,
             instructions_executed=insn_count[0],
+            trapped=bool(trap_state["trapped"]),
+            trap_kind=trap_state["trap_kind"],
+            trap_vector=trap_state["trap_vector"],
+            trap_pc=trap_state["trap_pc"],
+            trap_message=str(trap_state["trap_message"]),
+            watch_events=watch_events,
         )

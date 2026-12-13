@@ -33,10 +33,10 @@ from dos16re.models import FunctionInfo
 
 _BP_RE = re.compile(r"(byte|word|dword)?\s*(?:ptr\s+)?(?:ss:)?\[bp\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)\]", re.IGNORECASE)
 _MEM_RE = re.compile(
-    r"(byte|word|dword)?\s*(?:ptr\s+)?(?:(ds|es|ss|cs):)?\[([^\]]+)\]",
+    r"(byte|word|dword|qword)?\s*(?:ptr\s+)?(?:(ds|es|ss|cs):)?\[([^\]]+)\]",
     re.IGNORECASE,
 )
-_SIZE_WORDS = {"byte": 1, "word": 2, "dword": 4}
+_SIZE_WORDS = {"byte": 1, "word": 2, "dword": 4, "qword": 8}
 _REGS_16 = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "ds", "es", "ss", "cs"}
 _REGS_8 = {"al", "ah", "bl", "bh", "cl", "ch", "dl", "dh"}
 
@@ -161,6 +161,43 @@ def lift_function(
     for lv in func.locals:
         ir_func.used_locals[lv.name] = lv.type_hint
 
+    # Identify enclosing parent function for nested procedures so parent-frame accesses show parent variable names
+    parent_func: FunctionInfo | None = None
+    if func.is_nested:
+        for caller_xr in xref_db.xrefs_to(func.flat_addr):
+            for cand in functions.values():
+                if cand.flat_addr <= caller_xr.from_addr < cand.flat_addr + cand.size and cand.flat_addr != func.flat_addr:
+                    parent_func = cand
+                    break
+            if parent_func is not None:
+                break
+
+    # Precompute read-only float constant pool offsets (data offsets never written to)
+    written_data_offs: set[int] = set()
+    for xr in xref_db.xrefs:
+        if xr.kind in ("data_write", "indirect_write") and xr.to_addr >= program.data_region.flat_base:
+            written_data_offs.add(xr.to_addr - program.data_region.flat_base)
+    mutable_data_offs: set[int] = set()
+    for _sname, sinfo in program.image.symbols.items():
+        if sinfo.get("kind") == "data":
+            off_r = sinfo.get("offset", 0)
+            mutable_data_offs.add(int(off_r, 16) if isinstance(off_r, str) else int(off_r))
+
+    def _lift_fpu_operand(op_text: str, ins: DisasmInsn, static_link_reg: str | None) -> Expr:
+        op_expr, sz = _lift_operand(op_text, ins, static_link_reg)
+        if isinstance(op_expr, MemLoad) and isinstance(op_expr.addr, Const) and op_expr.seg == "ds":
+            off = op_expr.addr.value & 0xFFFF
+            dbuf = program.data_region.data
+            if off not in written_data_offs and off not in mutable_data_offs:
+                if sz == 8 and off + 8 <= len(dbuf):
+                    val = struct.unpack_from("<d", dbuf, off)[0]
+                    return Const(0, size=8, is_float=True, float_val=val)
+                if sz == 4 and off + 4 <= len(dbuf):
+                    val = struct.unpack_from("<f", dbuf, off)[0]
+                    raw_u32 = struct.unpack_from("<I", dbuf, off)[0]
+                    return Const(raw_u32, size=4, is_float=True, float_val=val)
+        return op_expr
+
     # Helper to lift a single operand into an IR Expr
     def _lift_operand(
         op_text: str,
@@ -226,7 +263,17 @@ def lift_function(
                     disp = _try_int(sl_m.group(2)) or 0
                     poff = disp if sign == "+" else -disp
                     addr_expr = BinOp("+", Var("static_link", size=2), Const(poff, size=2))
-                    return MemLoad(seg="ss", addr=addr_expr, size=sz, annotation=f"parent_frame[{poff:+d}]"), sz
+                    pvar_label = f"parent_frame[{poff:+d}]"
+                    if parent_func is not None:
+                        for lv in parent_func.locals:
+                            if lv.bp_offset == poff:
+                                pvar_label = f"parent:{parent_func.name}.{lv.name}"
+                                break
+                        for pm in parent_func.params:
+                            if pm.bp_offset == poff:
+                                pvar_label = f"parent:{parent_func.name}.{pm.name}"
+                                break
+                    return MemLoad(seg="ss", addr=addr_expr, size=sz, annotation=pvar_label), sz
 
             # Build address expression for `[base + index + disp]`
             addr_expr = _parse_mem_inner(inner, ir_func)
@@ -246,10 +293,11 @@ def lift_function(
             ir_func.ordered_addrs[b_idx + 1] if b_idx + 1 < len(ir_func.ordered_addrs) else None
         )
 
-        # Per-block local state for flags, pushed Pascal call args, and static-link register
+        # Per-block local state for flags, pushed Pascal call args, x87 FPU stack, and static-link register
         last_cmp: tuple[Expr, Expr] | None = None
         last_test: tuple[Expr, Expr] | None = None
         arg_stack: list[tuple[Expr, int]] = []  # (expr, byte_size)
+        fpu_stack: list[Expr] = []
         static_link_reg: str | None = None
         i = 0
 
@@ -594,8 +642,55 @@ def lift_function(
                 i += 1
                 continue
 
-            # NOP / CLD / STD / unrecognized
-            if m in ("nop", "cld", "std"):
+            # NOP / CLD / STD / FWAIT / WAIT
+            if m in ("nop", "cld", "std", "fwait", "wait", "fnop"):
+                i += 1
+                continue
+
+            # x87 FPU instructions (decoded identically from unpatched INT 34h-3Dh OR patched 9B D8..DF!)
+            if m in ("fld", "fild", "fld1", "fldz"):
+                if m == "fld1":
+                    fpu_stack.append(Const(0, size=8, is_float=True, float_val=1.0))
+                elif m == "fldz":
+                    fpu_stack.append(Const(0, size=8, is_float=True, float_val=0.0))
+                elif ops:
+                    fpu_stack.append(_lift_fpu_operand(ops[0], ins, static_link_reg))
+                i += 1
+                continue
+
+            if m in ("fadd", "fsub", "fmul", "fdiv", "faddp", "fsubp", "fmulp", "fdivp"):
+                op_sym = {"fadd": "+", "faddp": "+", "fsub": "-", "fsubp": "-", "fmul": "*", "fmulp": "*", "fdiv": "/", "fdivp": "/"}[m]
+                if m.endswith("p") and len(fpu_stack) >= 2:
+                    rhs = fpu_stack.pop()
+                    lhs = fpu_stack.pop()
+                    fpu_stack.append(BinOp(op_sym, lhs, rhs, signed=True))
+                elif ops and fpu_stack:
+                    rhs = _lift_fpu_operand(ops[-1], ins, static_link_reg)
+                    lhs = fpu_stack.pop()
+                    fpu_stack.append(BinOp(op_sym, lhs, rhs, signed=True))
+                i += 1
+                continue
+
+            if m in ("fchs", "fabs", "frndint") and fpu_stack:
+                top = fpu_stack.pop()
+                if m == "fchs":
+                    fpu_stack.append(UnaryOp("-", top))
+                elif m == "fabs":
+                    fpu_stack.append(CallExpr("fabs", None, (top,), "double", "fpu_fabs"))
+                else:
+                    fpu_stack.append(CallExpr("pascal_round_f64", None, (top,), "double", "fpu_round"))
+                i += 1
+                continue
+
+            if m in ("fist", "fistp", "fst", "fstp") and ops:
+                val_e = fpu_stack.pop() if (m.endswith("p") and fpu_stack) else (fpu_stack[-1] if fpu_stack else Const(0, 8, True, 0.0))
+                if m in ("fist", "fistp"):
+                    val_e = CallExpr("pascal_trunc_f64", None, (val_e,), "int16_t", "fpu_trunc")
+                dst_e, dsz = _lift_operand(ops[0], ins, static_link_reg)
+                if isinstance(dst_e, MemLoad):
+                    bb.stmts.append(MemStore(dst_e.seg, dst_e.addr, val_e, size=dsz, annotation=dst_e.annotation))
+                else:
+                    bb.stmts.append(Assign(ops[0].lower(), val_e, size=dsz))
                 i += 1
                 continue
 

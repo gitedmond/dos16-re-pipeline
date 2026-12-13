@@ -42,6 +42,11 @@ _RUNTIME_OP_FORMAT_C = {
     "lstr_len": "lstr_len({0})",
     "lstr_eq": "lstr_eq({0}, {1})",
     "lstr_cmp": "lstr_cmp({0}, {1})",
+    "pas_set_in": "pas_set_in({0}, {1})",
+    "fpu_trunc": "pascal_trunc_f64({0})",
+    "idiom_round_0501": "round_half_up_bias({0}, {1})",
+    "idiom_round_scaled_05001": "round_decimal_half_up_bias({0}, {1}, {2})",
+    "idiom_round_05": "round_half_up({0})",
 }
 
 
@@ -72,6 +77,9 @@ def emit_c_function(
     if info.indirect_accesses:
         for ia in info.indirect_accesses[:6]:
             lines.append(f" * Trace-resolved indirect: {ia['expr']} -> {ia['label']} (@ data+0x{ia['effective_offset']:04X})")
+    if ir_func.extra_metadata.get("rounding_idioms"):
+        for ri in ir_func.extra_metadata["rounding_idioms"]:
+            lines.append(f" * Rounding idiom: {ri['formula']} ({ri['idiom']})")
     lines.append(" */")
 
     # Signature
@@ -138,6 +146,8 @@ def emit_pascal_function(
 def _format_expr_c(expr: Expr) -> str:
     if isinstance(expr, Const):
         if expr.is_float and expr.float_val is not None:
+            if expr.size == 8:
+                return f"{expr.float_val:.10g}"
             return f"{expr.float_val:.6g}f"
         if expr.value >= 16 or expr.value < 0:
             return f"0x{expr.value & 0xFFFF:X}" if expr.value >= 0 else str(expr.value)
@@ -170,7 +180,7 @@ def _format_expr_c(expr: Expr) -> str:
 
     if isinstance(expr, MemLoad):
         addr = _format_expr_c(expr.addr)
-        fn = {1: "mem_u8", 2: "mem_i16", 4: "mem_u32"}.get(expr.size, "mem_i16")
+        fn = {1: "mem_u8", 2: "mem_i16", 4: "mem_u32", 8: "mem_f64"}.get(expr.size, "mem_i16")
         if expr.seg == "ss":
             fn = {1: "stack_u8", 2: "stack_i16", 4: "stack_u32"}.get(expr.size, "stack_i16")
         return f"{fn}({addr})"
@@ -205,13 +215,19 @@ def _emit_struct_c(node: StructNode, indent: int) -> list[str]:
     if isinstance(node, StmtNode):
         st = node.stmt
         if isinstance(st, Assign):
-            cmt = f"  /* {st.comment} */" if st.comment else ""
+            cmt_parts = [st.comment] if st.comment else []
+            if isinstance(st.expr, MemLoad) and st.expr.annotation:
+                cmt_parts.append(st.expr.annotation)
+            cmt = f"  /* {'; '.join(cmt_parts)} */" if cmt_parts else ""
             lines.append(f"{pad}{st.target} = {_format_expr_c(st.expr)};{cmt}")
         elif isinstance(st, MemStore):
-            fn = {1: "mem_write_u8", 2: "mem_write_i16", 4: "mem_write_u32"}.get(st.size, "mem_write_i16")
+            fn = {1: "mem_write_u8", 2: "mem_write_i16", 4: "mem_write_u32", 8: "mem_write_f64"}.get(st.size, "mem_write_i16")
             if st.seg == "ss":
                 fn = {1: "stack_write_u8", 2: "stack_write_i16", 4: "stack_write_u32"}.get(st.size, "stack_write_i16")
-            ann = f"  /* {st.annotation} */" if st.annotation else ""
+            ann_parts = [st.annotation] if st.annotation else []
+            if isinstance(st.value, CallExpr) and st.value.semantic_op and st.value.semantic_op.startswith("idiom_"):
+                ann_parts.append(f"rounding idiom: {st.value.semantic_op}")
+            ann = f"  /* {'; '.join(ann_parts)} */" if ann_parts else ""
             lines.append(f"{pad}{fn}({_format_expr_c(st.addr)}, {_format_expr_c(st.value)});{ann}")
         elif isinstance(st, CallStmt):
             cmt = f"  /* {st.comment} */" if st.comment else ""

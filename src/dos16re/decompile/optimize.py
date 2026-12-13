@@ -21,22 +21,28 @@ from dos16re.decompile.ir import (
 )
 
 
+from dos16re.decompile.rounding import recognize_rounding_idiom
+
+
 def optimize_ir(ir_func: IRFunction) -> IRFunction:
-    """Run algebraic simplification, expression folding, and dead-temp cleanup over an IRFunction."""
+    """Run algebraic simplification, rounding-idiom recognition, and dead-temp cleanup over an IRFunction."""
+    idioms_found: list[dict[str, str]] = []
     for bb in ir_func.blocks.values():
-        # Pass 1: Fold known MS Pascal runtime helper calls (r4_add -> a + b, etc.) and simplify expressions
-        bb.stmts = [_fold_stmt(s) for s in bb.stmts]
+        # Pass 1: Fold known MS Pascal runtime helper calls & rounding idioms
+        bb.stmts = [_fold_stmt(s, idioms_found) for s in bb.stmts]
 
         # Pass 2: Collapse `dx = ax >> 15; _div_tmp = ax; ax = _div_tmp / d; dx = _div_tmp % d`
         bb.stmts = _collapse_idiv_pattern(bb.stmts)
 
-        # Pass 3: Remove redundant self-assignments (`ax = ax`) and unused `dx_ax` split temps if returning dx_ax
+        # Pass 3: Remove redundant self-assignments (`ax = ax`)
         bb.stmts = _cleanup_redundant_stmts(bb.stmts)
 
+    if idioms_found:
+        ir_func.extra_metadata["rounding_idioms"] = idioms_found
     return ir_func
 
 
-def _fold_expr(expr: Expr) -> Expr:
+def _fold_expr(expr: Expr, idioms_out: list[dict[str, str]] | None = None) -> Expr:
     if isinstance(expr, UnaryOp):
         op_e = _fold_expr(expr.operand)
         if isinstance(op_e, Const):
@@ -63,12 +69,12 @@ def _fold_expr(expr: Expr) -> Expr:
                 return Const(l.value | r.value, size=max(l.size, r.size))
             if expr.op == "^":
                 return Const(l.value ^ r.value, size=max(l.size, r.size))
-        # Identity simplifications
-        if expr.op == "+" and isinstance(r, Const) and r.value == 0:
+        # Identity simplifications (integer constants only — never drop float constants!)
+        if expr.op == "+" and isinstance(r, Const) and not r.is_float and r.value == 0:
             return l
-        if expr.op == "-" and isinstance(r, Const) and r.value == 0:
+        if expr.op == "-" and isinstance(r, Const) and not r.is_float and r.value == 0:
             return l
-        if expr.op == "*" and isinstance(r, Const) and r.value == 1:
+        if expr.op == "*" and isinstance(r, Const) and not r.is_float and r.value == 1:
             return l
         if expr.op == "&" and l == r:
             return l
@@ -83,8 +89,23 @@ def _fold_expr(expr: Expr) -> Expr:
         return RegPair(_fold_expr(expr.high), _fold_expr(expr.low))
 
     if isinstance(expr, CallExpr):
-        folded_args = tuple(_fold_expr(a) for a in expr.args)
-        # Fold recognized MS Pascal 4-byte REAL math calls into clean semantic ops
+        folded_args = tuple(_fold_expr(a, idioms_out) for a in expr.args)
+        rebuilt = CallExpr(
+            expr.target_name,
+            expr.target_flat_addr,
+            folded_args,
+            expr.return_type,
+            expr.semantic_op,
+            expr.via_thunk,
+        )
+        # Recognize MS Pascal financial rounding idioms (`trunc(x*10^n + 0.5001)`, `trunc(x + 0.501)`, `floor(x + 0.5)`)
+        rec = recognize_rounding_idiom(rebuilt)
+        if rec is not None:
+            if idioms_out is not None:
+                idioms_out.append({"idiom": rec.idiom_name, "formula": rec.formula})
+            return rec.replacement
+
+        # Fold recognized MS Pascal 4-byte REAL math & LSTRING / SET calls into clean semantic ops
         sem = expr.semantic_op
         if sem == "r4_add" and len(folded_args) == 2:
             return CallExpr("r4_add", expr.target_flat_addr, folded_args, "float", sem, expr.via_thunk)
@@ -100,30 +121,31 @@ def _fold_expr(expr: Expr) -> Expr:
             return CallExpr("lstr_len", expr.target_flat_addr, folded_args, "uint8_t", sem, expr.via_thunk)
         if sem == "lstr_eq" and len(folded_args) == 2:
             return CallExpr("lstr_eq", expr.target_flat_addr, folded_args, "int16_t", sem, expr.via_thunk)
-        return CallExpr(
-            expr.target_name,
-            expr.target_flat_addr,
-            folded_args,
-            expr.return_type,
-            expr.semantic_op,
-            expr.via_thunk,
-        )
+        if sem == "pas_set_in" and len(folded_args) == 2:
+            return CallExpr("pas_set_in", expr.target_flat_addr, folded_args, "int16_t", sem, expr.via_thunk)
+        return rebuilt
 
     return expr
 
 
-def _fold_stmt(stmt: Stmt) -> Stmt:
+def _fold_stmt(stmt: Stmt, idioms_out: list[dict[str, str]] | None = None) -> Stmt:
     if isinstance(stmt, Assign):
-        return Assign(stmt.target, _fold_expr(stmt.expr), stmt.size, stmt.comment)
+        return Assign(stmt.target, _fold_expr(stmt.expr, idioms_out), stmt.size, stmt.comment)
     if isinstance(stmt, MemStore):
-        return MemStore(stmt.seg, _fold_expr(stmt.addr), _fold_expr(stmt.value), stmt.size, stmt.annotation)
+        return MemStore(
+            stmt.seg,
+            _fold_expr(stmt.addr, idioms_out),
+            _fold_expr(stmt.value, idioms_out),
+            stmt.size,
+            stmt.annotation,
+        )
     if isinstance(stmt, CallStmt):
-        ce = _fold_expr(stmt.call)
+        ce = _fold_expr(stmt.call, idioms_out)
         return CallStmt(ce if isinstance(ce, CallExpr) else stmt.call, stmt.comment)
     if isinstance(stmt, CondJump):
-        return CondJump(_fold_expr(stmt.cond), stmt.true_target, stmt.false_target)
+        return CondJump(_fold_expr(stmt.cond, idioms_out), stmt.true_target, stmt.false_target)
     if isinstance(stmt, ReturnStmt):
-        return ReturnStmt(_fold_expr(stmt.value) if stmt.value is not None else None)
+        return ReturnStmt(_fold_expr(stmt.value, idioms_out) if stmt.value is not None else None)
     return stmt
 
 

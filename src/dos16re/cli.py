@@ -10,7 +10,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from dos16re.abi import RuntimeSignatureMatcher, discover_and_analyze_functions
+from dos16re.abi import (
+    RuntimeSignatureMatcher,
+    discover_and_analyze_functions,
+    learn_signatures_from_examples,
+)
 from dos16re.decompile import decompile_function, decompile_program
 from dos16re.emu import Dos16Oracle, enrich_with_traces
 from dos16re.export import export_ghidra_bundle
@@ -399,6 +403,37 @@ def _cmd_import_dosbox_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_learn_sigs(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, _ = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    examples: list[tuple[int, str, str]] = []
+    for raw_ex in args.example:
+        # Format: `<addr_or_name>=<SIG_NAME>[:<category>]`
+        lhs, rhs = raw_ex.split("=", 1)
+        fn = _resolve_func_selector(lhs, functions)
+        if fn is None:
+            raise ValueError(f"Function selector {lhs!r} not found")
+        if ":" in rhs:
+            sname, cat = rhs.split(":", 1)
+        else:
+            sname, cat = rhs, "learned_runtime"
+        examples.append((fn.flat_addr, sname.strip(), cat.strip()))
+
+    learned = learn_signatures_from_examples(program, xref_db, functions, examples, out_yaml_path=args.out)
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "learn-sigs", "data": {"out": args.out, "signatures": learned}}, indent=2))
+    else:
+        print(f"Learned {len(learned)} signature(s)" + (f" -> {args.out}" if args.out else ""))
+        for s in learned:
+            print(f"  {s['name']} ({s['category']}): {s['pattern_hex']}")
+    return 0
+
+
 def _cmd_export_ghidra(args: argparse.Namespace) -> int:
     _, program, xref_db, functions, _, _ = _load_pipeline(
         args.target,
@@ -494,6 +529,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_dbl.add_argument("--dump-id", default=None, help="Optional dump_id tag for imported watch entries")
     p_dbl.add_argument("--json", action="store_true", help="Output JSON")
     p_dbl.set_defaults(func_handler=_cmd_import_dosbox_log)
+
+    p_ls = sub.add_parser("learn-sigs", help="Learn reusable YAML runtime signatures from 1-2 named example functions")
+    _add_common(p_ls)
+    p_ls.add_argument("--example", action="append", required=True, help="Example mapping: <func_name_or_addr>=<SIG_NAME>[:<category>]")
+    p_ls.add_argument("--out", default=None, help="Output YAML signature file path")
+    p_ls.add_argument("--json", action="store_true", help="Output JSON")
+    p_ls.set_defaults(func_handler=_cmd_learn_sigs)
 
     p_gh = sub.add_parser("export-ghidra", help="Export flattened overlay map, resolved thunks, and Ghidra import script")
     _add_common(p_gh)

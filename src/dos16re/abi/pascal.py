@@ -245,7 +245,8 @@ def _analyze_function_abi(
                     sign = bp_m.group(2)
                     val = _parse_int(bp_m.group(3))
                     cand_off = val if sign == "+" else -val
-                    if cand_off in (first_param_bp, -2):
+                    # Static link can be passed at any `[bp + n]` param slot OR saved at `[bp - 2]`
+                    if cand_off >= first_param_bp or cand_off == -2:
                         static_link_reg = parts[0]
                         static_link_bp_offset = cand_off
         if static_link_reg and "ss:" in op_l:

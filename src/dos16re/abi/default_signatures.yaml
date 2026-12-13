@@ -128,6 +128,71 @@ signatures:
     heuristic_tag: "lstr_cmp"
     description: "Lexicographical compare of two MS Pascal LSTRINGs"
 
+  # --- MS Pascal SET helpers (up to 255 elements / 32-byte bitsets) ---
+  - name: PAS_SET_IN
+    category: pascal_set
+    semantic_op: pas_set_in
+    return_type: int16_t
+    arity: 2
+    param_types: [uint8_t, "const uint8_t*"]
+    heuristic_tag: "pas_set_in"
+    description: "MS Pascal SET membership test (elem in set[0..255])"
+
+  - name: PAS_SET_UNION
+    category: pascal_set
+    semantic_op: pas_set_union
+    return_type: void
+    arity: 3
+    param_types: ["uint8_t*", "const uint8_t*", "const uint8_t*"]
+    heuristic_tag: "pas_set_union"
+    description: "MS Pascal 32-byte SET union (dst = a | b)"
+
+  - name: PAS_SET_INTERSECT
+    category: pascal_set
+    semantic_op: pas_set_intersect
+    return_type: void
+    arity: 3
+    param_types: ["uint8_t*", "const uint8_t*", "const uint8_t*"]
+    heuristic_tag: "pas_set_intersect"
+    description: "MS Pascal 32-byte SET intersection (dst = a & b)"
+
+  - name: PAS_SET_DIFF
+    category: pascal_set
+    semantic_op: pas_set_diff
+    return_type: void
+    arity: 3
+    param_types: ["uint8_t*", "const uint8_t*", "const uint8_t*"]
+    heuristic_tag: "pas_set_diff"
+    description: "MS Pascal 32-byte SET difference (dst = a & ~b)"
+
+  - name: PAS_SET_ADD
+    category: pascal_set
+    semantic_op: pas_set_add
+    return_type: void
+    arity: 2
+    param_types: [uint8_t, "uint8_t*"]
+    heuristic_tag: "pas_set_add"
+    description: "MS Pascal SET element insertion (set |= 1 << elem)"
+
+  # --- MS Pascal TRUNC / ROUND helpers ---
+  - name: PAS_TRUNC
+    category: real8_math
+    semantic_op: pas_trunc
+    return_type: int16_t
+    arity: 1
+    param_types: [double]
+    heuristic_tag: "pas_trunc"
+    description: "MS Pascal TRUNC(real) -> integer"
+
+  - name: PAS_ROUND
+    category: real8_math
+    semantic_op: pas_round
+    return_type: int16_t
+    arity: 1
+    param_types: [double]
+    heuristic_tag: "pas_round"
+    description: "MS Pascal ROUND(real) -> integer"
+
   # --- DOS INT 21h / BIOS I/O wrappers ---
   - name: DOS_INT21_PRINT
     category: dos_io

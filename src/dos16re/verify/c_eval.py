@@ -8,7 +8,19 @@ import struct
 from dataclasses import dataclass
 from typing import Any
 
-from dos16re.emu.oracle import pascal_round_half_away
+from dos16re.emu.oracle import (
+    is_f32_denormal_or_nan,
+    is_f64_denormal_or_nan,
+    pascal_round_half_away,
+)
+
+
+class FpuTrapError(RuntimeError):
+    """Raised by CEvaluator when an IEEE-754 denormal or invalid FPU op occurs (matches INT 75h)."""
+
+    def __init__(self, trap_kind: str, message: str) -> None:
+        super().__init__(message)
+        self.trap_kind = trap_kind
 
 _TOKEN_SPEC = [
     ("BLOCK_COMMENT", r"/\*[\s\S]*?\*/"),
@@ -370,8 +382,10 @@ class CParser:
 
         if tok.kind == "FLOAT":
             self.eat()
-            fval = float(tok.value.rstrip("fF"))
-            return ("float", fval)
+            raw = tok.value
+            is_f32 = raw.endswith(("f", "F"))
+            fval = float(raw.rstrip("fF"))
+            return ("float" if is_f32 else "double", fval)
 
         if tok.kind == "IDENT":
             name = self.eat().value
@@ -609,6 +623,8 @@ class CEvaluator:
             return expr[1]
         if kind == "float":
             return _f32_to_bits(expr[1])
+        if kind == "double":
+            return float(expr[1])
         if kind == "var":
             return env.get(expr[1], 0)
         if kind == "cast":
@@ -616,7 +632,10 @@ class CEvaluator:
             return self._coerce(self._eval_expr(inner, env, types), ctype)
         if kind == "unary":
             _, op, inner = expr
-            v = int(self._eval_expr(inner, env, types))
+            raw_v = self._eval_expr(inner, env, types)
+            if isinstance(raw_v, float) and op == "-":
+                return -raw_v
+            v = int(raw_v)
             if op == "-":
                 return _to_i16(-v)
             if op == "~":
@@ -625,8 +644,22 @@ class CEvaluator:
                 return 0 if v else 1
         if kind == "bin":
             _, op, l_e, r_e = expr
-            lv = int(self._eval_expr(l_e, env, types))
-            rv = int(self._eval_expr(r_e, env, types))
+            lv_raw = self._eval_expr(l_e, env, types)
+            rv_raw = self._eval_expr(r_e, env, types)
+            if isinstance(lv_raw, float) or isinstance(rv_raw, float):
+                lf, rf = float(lv_raw), float(rv_raw)
+                if op == "+":
+                    return lf + rf
+                if op == "-":
+                    return lf - rf
+                if op == "*":
+                    return lf * rf
+                if op == "/":
+                    if rf == 0.0:
+                        raise FpuTrapError("fpu_div_zero" if lf != 0.0 else "fpu_invalid", "division by zero")
+                    return lf / rf
+            lv = int(lv_raw)
+            rv = int(rv_raw)
             if op == "+":
                 return _to_i16(lv + rv)
             if op == "-":
@@ -692,6 +725,45 @@ class CEvaluator:
             off = _to_u16(int(args[0]))
             if off + 4 <= len(self.data_mem):
                 return struct.unpack_from("<I", self.data_mem, off)[0]
+            return 0
+        if name == "mem_f64":
+            off = _to_u16(int(args[0]))
+            if off + 8 <= len(self.data_mem):
+                raw8 = bytes(self.data_mem[off : off + 8])
+                err = is_f64_denormal_or_nan(raw8)
+                if err:
+                    raise FpuTrapError(err, f"denormal/NaN float64 at data+0x{off:04X}")
+                return struct.unpack("<d", raw8)[0]
+            return 0.0
+        if name == "mem_write_f64":
+            off = _to_u16(int(args[0]))
+            if off + 8 <= len(self.data_mem):
+                struct.pack_into("<d", self.data_mem, off, float(args[1]))
+            return 0
+        if name == "pascal_trunc_f64":
+            val = float(args[0])
+            if math.isnan(val) or math.isinf(val) or val < -32768.0 or val > 32767.0:
+                raise FpuTrapError("fpu_invalid", f"invalid float on trunc ({val})")
+            return _to_i16(int(math.trunc(val)))
+        if name == "round_half_up_bias":
+            val = float(args[0]) + float(args[1])
+            if math.isnan(val) or math.isinf(val) or val < -32768.0 or val > 32767.0:
+                raise FpuTrapError("fpu_invalid", f"invalid float on round_half_up_bias ({val})")
+            return _to_i16(int(math.trunc(val)))
+        if name == "round_decimal_half_up_bias":
+            val = float(args[0]) * (10.0 ** int(args[1])) + float(args[2])
+            if math.isnan(val) or math.isinf(val) or val < -32768.0 or val > 32767.0:
+                raise FpuTrapError("fpu_invalid", f"invalid float on round_decimal_half_up_bias ({val})")
+            return _to_i16(int(math.trunc(val)))
+        if name == "round_half_up":
+            val = math.floor(float(args[0]) + 0.5)
+            return _to_i16(int(val))
+        if name == "pas_set_in":
+            elem = _to_u8(int(args[0]))
+            set_off = _to_u16(int(args[1]))
+            byte_idx = set_off + (elem >> 3)
+            if byte_idx < len(self.data_mem):
+                return 1 if (self.data_mem[byte_idx] & (1 << (elem & 7))) else 0
             return 0
         if name == "mem_write_u8":
             off = _to_u16(int(args[0]))

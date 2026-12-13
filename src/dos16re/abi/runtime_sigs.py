@@ -166,6 +166,10 @@ class RuntimeSignatureMatcher:
             if any("byte ptr [si]" in o or "byte ptr [bx]" in o for o in ops):
                 return "lstr_eq"
 
+        # MS Pascal SET membership helper: `shr reg, 3` + `and reg, 7` + `shl ..., cl`
+        if "shr " in text and ", 3" in text and "and " in text and ", 7" in text and "shl " in text and ", cl" in text:
+            return "pas_set_in"
+
         return None
 
 
