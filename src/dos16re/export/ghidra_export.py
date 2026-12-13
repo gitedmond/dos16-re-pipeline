@@ -220,10 +220,15 @@ def run():
             labels.append(s.getName())
 
     ref_count = 0
-    rit = ref_mgr.getReferenceIterator(currentProgram.getMinAddress())
-    while rit.hasNext():
-        rit.next()
-        ref_count += 1
+    seen_refs = set()
+    for blk in mem.getBlocks():
+        rit = ref_mgr.getReferenceIterator(blk.getStart())
+        while rit.hasNext():
+            r = rit.next()
+            key = (str(r.getFromAddress()), str(r.getToAddress())) if hasattr(r, "getFromAddress") else (ref_count, blk.getName())
+            if key not in seen_refs:
+                seen_refs.add(key)
+                ref_count += 1
 
     payload = {
         "program_name": currentProgram.getName(),
