@@ -473,31 +473,34 @@ class Dos16Oracle:
 
             uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, _hook_mem)
 
-        # Start real-mode execution
+        # Start real-mode execution and always release native Unicorn handle cleanly
         start_phys = (start_seg << 4) + start_off
-        uc.emu_start(start_phys, _HALT_PHYS)
+        try:
+            uc.emu_start(start_phys, _HALT_PHYS)
 
-        ax = uc.reg_read(UC_X86_REG_AX) & 0xFFFF
-        dx = uc.reg_read(UC_X86_REG_DX) & 0xFFFF
-        dx_ax_u32 = (dx << 16) | ax
-        dx_ax_i32 = struct.unpack("<i", struct.pack("<I", dx_ax_u32))[0]
-        ax_i16 = struct.unpack("<h", struct.pack("<H", ax))[0]
-        float32_ret = struct.unpack("<f", struct.pack("<I", dx_ax_u32))[0]
-        eflags = uc.reg_read(UC_X86_REG_EFLAGS) & 0xFFFF
+            ax = uc.reg_read(UC_X86_REG_AX) & 0xFFFF
+            dx = uc.reg_read(UC_X86_REG_DX) & 0xFFFF
+            dx_ax_u32 = (dx << 16) | ax
+            dx_ax_i32 = struct.unpack("<i", struct.pack("<I", dx_ax_u32))[0]
+            ax_i16 = struct.unpack("<h", struct.pack("<H", ax))[0]
+            float32_ret = struct.unpack("<f", struct.pack("<I", dx_ax_u32))[0]
+            eflags = uc.reg_read(UC_X86_REG_EFLAGS) & 0xFFFF
 
-        final_data = bytes(uc.mem_read(data_phys, len(data_reg.data))) if data_reg.data else b""
-        regs_out = {
-            "ax": ax,
-            "bx": uc.reg_read(UC_X86_REG_BX) & 0xFFFF,
-            "cx": uc.reg_read(UC_X86_REG_CX) & 0xFFFF,
-            "dx": dx,
-            "si": uc.reg_read(UC_X86_REG_SI) & 0xFFFF,
-            "di": uc.reg_read(UC_X86_REG_DI) & 0xFFFF,
-            "bp": uc.reg_read(UC_X86_REG_BP) & 0xFFFF,
-            "sp": uc.reg_read(UC_X86_REG_SP) & 0xFFFF,
-            "ds": uc.reg_read(UC_X86_REG_DS) & 0xFFFF,
-            "es": uc.reg_read(UC_X86_REG_ES) & 0xFFFF,
-        }
+            final_data = bytes(uc.mem_read(data_phys, len(data_reg.data))) if data_reg.data else b""
+            regs_out = {
+                "ax": ax,
+                "bx": uc.reg_read(UC_X86_REG_BX) & 0xFFFF,
+                "cx": uc.reg_read(UC_X86_REG_CX) & 0xFFFF,
+                "dx": dx,
+                "si": uc.reg_read(UC_X86_REG_SI) & 0xFFFF,
+                "di": uc.reg_read(UC_X86_REG_DI) & 0xFFFF,
+                "bp": uc.reg_read(UC_X86_REG_BP) & 0xFFFF,
+                "sp": uc.reg_read(UC_X86_REG_SP) & 0xFFFF,
+                "ds": uc.reg_read(UC_X86_REG_DS) & 0xFFFF,
+                "es": uc.reg_read(UC_X86_REG_ES) & 0xFFFF,
+            }
+        finally:
+            del uc
 
         return EmulationResult(
             ax=ax,

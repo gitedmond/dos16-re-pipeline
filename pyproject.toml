@@ -32,3 +32,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
+# Unicorn 2.x on Windows triggers an internal SEH memory-commit probe inside uc_mem_map;
+# disable pytest's faulthandler plugin so benign handled SEH probes don't flood stderr.
+addopts = "-p no:faulthandler"

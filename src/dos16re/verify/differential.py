@@ -16,6 +16,8 @@ from dos16re.verify.c_eval import CEvaluator
 class TestVector:
     """Single differential test vector for a 16-bit function."""
 
+    __test__ = False
+
     args: list[tuple[int, int]]  # [(value, byte_size), ...] in Pascal left-to-right order
     initial_regs: dict[str, int] = field(default_factory=dict)
     data_overrides: dict[int, bytes] = field(default_factory=dict)

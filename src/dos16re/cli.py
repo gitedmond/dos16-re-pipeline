@@ -1,0 +1,435 @@
+"""Unified `dos16re` CLI: inspect, flatten, xrefs, decompile, verify, and export-ghidra."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import struct
+import sys
+from pathlib import Path
+from typing import Any
+
+from dos16re.abi import RuntimeSignatureMatcher, discover_and_analyze_functions
+from dos16re.decompile import decompile_function, decompile_program
+from dos16re.emu import Dos16Oracle, enrich_with_traces
+from dos16re.export import export_ghidra_bundle
+from dos16re.flatten import build_xref_database, flatten_program
+from dos16re.ingest import load_target
+from dos16re.models import FunctionInfo
+from dos16re.verify import TestVector, verify_function_differential
+
+
+def _load_pipeline(
+    target: str,
+    *,
+    trace_path: str | None = None,
+    sigs_path: str | None = None,
+    thunk_patterns_path: str | None = None,
+    overlay_file: str | None = None,
+):
+    image, traces = load_target(
+        target,
+        overlay_file=overlay_file,
+        thunk_patterns_path=thunk_patterns_path,
+        trace_path=trace_path,
+    )
+    program = flatten_program(image)
+    xref_db = build_xref_database(program)
+    extra_sigs = [sigs_path] if sigs_path else None
+    functions = discover_and_analyze_functions(program, xref_db, extra_sig_paths=extra_sigs)
+    enrichment = enrich_with_traces(program, xref_db, functions, traces) if traces else None
+    matcher = RuntimeSignatureMatcher(extra_sig_paths=extra_sigs)
+    return image, program, xref_db, functions, enrichment, matcher
+
+
+def _resolve_func_selector(selector: str, functions: dict[int, FunctionInfo]) -> FunctionInfo | None:
+    s = selector.strip()
+    try:
+        addr = int(s, 16) if s.lower().startswith("0x") else int(s)
+        if addr in functions:
+            return functions[addr]
+    except ValueError:
+        pass
+    for f in functions.values():
+        if f.name.lower() == s.lower():
+            return f
+    return None
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    image, program, xref_db, functions, enrichment, _ = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    payload: dict[str, Any] = {
+        "source": image.source_path,
+        "source_kind": image.source_kind,
+        "packer_detected": image.packer_detected,
+        "unpacked": image.unpacked,
+        "mz_header": image.mz_header.to_dict() if image.mz_header else None,
+        "entry_point": image.entry_point.to_dict(),
+        "flatten": program.summary(),
+        "xrefs_summary": xref_db.summary(),
+        "enrichment": enrichment.to_dict() if enrichment else None,
+        "functions": [functions[a].to_dict() for a in sorted(functions.keys())],
+        "strings": [s.to_dict() for s in xref_db.strings.values()],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"Target:   {image.source_path} ({image.source_kind})")
+    print(f"Packer:   {image.packer_detected or 'none'} (unpacked={image.unpacked})")
+    print(f"Entry:    {image.entry_point}")
+    print(f"Overlays: {len(program.overlay_regions)} | Thunks: {len(program.thunks)} (unresolved={len(program.unresolved_thunks)})")
+    print(f"Strings:  {len(xref_db.strings)} | XRefs: {len(xref_db.xrefs)} (unresolved indirect={len(xref_db.unresolved_indirects())})")
+    if enrichment:
+        print(f"Trace:    {enrichment.trace_events_processed} events, {enrichment.indirect_xrefs_resolved} indirect XREFs resolved")
+    print("\nDiscovered Functions:")
+    for a in sorted(functions.keys()):
+        f = functions[a]
+        rt = f" [RT: {f.runtime_helper}]" if f.runtime_helper else ""
+        nest = " [NESTED]" if f.is_nested else ""
+        print(f"  0x{f.flat_addr:08X}  {f.name:30s}  {f.provenance():22s}  {f.calling_convention} cleanup={f.stack_cleanup_bytes}B{nest}{rt}")
+    return 0
+
+
+def _cmd_flatten(args: argparse.Namespace) -> int:
+    _, program, _, _, _, _ = _load_pipeline(
+        args.target,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    summary = program.summary()
+    if args.out:
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        for reg in program.all_regions:
+            (out / f"{reg.region_id}.bin").write_bytes(reg.data)
+        (out / "flattened_map.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        if not args.json:
+            print(f"Wrote flattened map & {len(program.all_regions)} region binaries to {out}")
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"Resident: {summary['resident_region']['flat_base']}..{summary['resident_region']['flat_end']} ({summary['resident_region']['size']}B)")
+        print(f"Data:     {summary['data_region']['flat_base']}..{summary['data_region']['flat_end']} ({summary['data_region']['size']}B)")
+        for ovl in summary["overlays"]:
+            print(f"Overlay:  {ovl['region_id']:6s} {ovl['flat_base']}..{ovl['flat_end']} (orig seg={ovl['runtime_segment']}, pool={ovl['pool_id']}, {ovl['size']}B)")
+        print(f"Thunks:   {summary['thunk_resolved']}/{summary['thunk_total']} resolved")
+    return 0
+
+
+def _cmd_xrefs(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, enrichment, _ = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    if args.string:
+        matches = xref_db.find_string_xrefs(args.string)
+        if args.json:
+            print(json.dumps(matches, indent=2))
+        else:
+            for item in matches:
+                s = item["string"]
+                print(f"{s['flat_addr']} ({s['kind']} @ data+{s['data_offset']}): \"{s['value']}\"")
+                for xr in item["xrefs"]:
+                    print(f"  <- {xr['from_addr']} [{xr['kind']}] {xr['note']}")
+        return 0
+
+    if args.to:
+        fn = _resolve_func_selector(args.to, functions)
+        target_addr = fn.flat_addr if fn else (int(args.to, 16) if args.to.lower().startswith("0x") else int(args.to))
+        refs = xref_db.xrefs_to(target_addr)
+    elif args.unresolved:
+        refs = xref_db.unresolved_indirects()
+    else:
+        refs = xref_db.xrefs
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "summary": xref_db.summary(),
+                    "enrichment": enrichment.to_dict() if enrichment else None,
+                    "xrefs": [r.to_dict() for r in refs],
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"Showing {len(refs)} XREFs (total={len(xref_db.xrefs)}, unresolved_indirect={len(xref_db.unresolved_indirects())}):")
+        for r in refs:
+            print(f"  {r.from_addr:08X} ({r.from_region:8s}) -> {r.to_addr:08X} ({r.to_region:10s}) [{r.kind:14s}] {r.note}")
+    return 0
+
+
+def _cmd_decompile(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    style = args.style
+
+    if args.func:
+        fn = _resolve_func_selector(args.func, functions)
+        if fn is None:
+            print(f"Error: function {args.func!r} not found", file=sys.stderr)
+            return 1
+        df = decompile_function(program, xref_db, functions, fn, style=style, sig_matcher=matcher)
+        code = df.pascal_code if style == "pascal" and df.pascal_code else df.c_code
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(code + "\n", encoding="utf-8")
+            print(f"Wrote {fn.name} to {out_p}")
+        else:
+            print(code)
+        return 0
+
+    decompiled = decompile_program(
+        program,
+        xref_db,
+        functions,
+        style=style,
+        overlay_filter=args.overlay,
+        sig_matcher=matcher,
+    )
+
+    if args.out:
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ext = ".pas" if style == "pascal" else ".c"
+        by_region: dict[str, list[str]] = {}
+        for fa in sorted(decompiled.keys()):
+            df = decompiled[fa]
+            code = df.pascal_code if style == "pascal" and df.pascal_code else df.c_code
+            by_region.setdefault(df.info.region_id, []).append(code)
+        for rid, blocks in by_region.items():
+            (out_dir / f"{rid}{ext}").write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
+        print(f"Decompiled {len(decompiled)} functions into {out_dir}")
+    else:
+        for fa in sorted(decompiled.keys()):
+            df = decompiled[fa]
+            code = df.pascal_code if style == "pascal" and df.pascal_code else df.c_code
+            print(code)
+            print()
+    return 0
+
+
+def _auto_generate_vectors(fn: FunctionInfo, count: int, seed: int) -> list[TestVector]:
+    rng = random.Random(seed)
+    n_words = fn.stack_cleanup_bytes // 2 if fn.stack_cleanup_bytes > 0 else len(fn.params)
+    vectors: list[TestVector] = []
+
+    # Check if this function takes 4-byte REAL4 float args
+    is_real4 = "real4" in fn.name.lower() and n_words == 4
+
+    for idx in range(count):
+        if is_real4:
+            a = rng.choice([0.0, 1.5, 100.0, 250.5, rng.uniform(-50.0, 500.0)])
+            b = rng.choice([0.5, 1.0, 1.15, 0.8, rng.uniform(0.1, 5.0)])
+            fa = struct.unpack("<I", struct.pack("<f", a))[0]
+            fb = struct.unpack("<I", struct.pack("<f", b))[0]
+            vectors.append(TestVector(args=[(fa, 4), (fb, 4)], label=f"auto_r4_{idx}"))
+        else:
+            args_list: list[tuple[int, int]] = []
+            for _ in range(n_words):
+                v = rng.choice([0, 1, 2, 3, 4, 5, 10, 50, 100, 200, 1000, rng.randint(-50, 2000)])
+                args_list.append((v & 0xFFFF, 2))
+            init_regs: dict[str, int] = {}
+            watch: list[tuple[int, int]] = []
+            if fn.indirect_accesses:
+                for ia in fn.indirect_accesses:
+                    init_regs[ia["base_reg"]] = ia["base_value"]
+                    watch.append((ia["effective_offset"], ia["size"]))
+            elif "flag" in fn.name.lower():
+                init_regs["di"] = 0x0100
+                watch.append((0x0120, 1))
+            vectors.append(
+                TestVector(
+                    args=args_list,
+                    initial_regs=init_regs,
+                    watch_data_offsets=watch,
+                    label=f"auto_{idx}",
+                )
+            )
+    return vectors
+
+
+def _load_vectors_json(path: str) -> dict[str, list[TestVector]]:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    out: dict[str, list[TestVector]] = {}
+    for fname, vec_list in raw.items():
+        out[fname] = []
+        for item in vec_list:
+            args = [(int(v), int(sz)) for v, sz in item.get("args", [])]
+            init_regs = {k: (int(v, 16) if isinstance(v, str) else int(v)) for k, v in item.get("initial_regs", {}).items()}
+            watch = [(int(o, 16) if isinstance(o, str) else int(o), int(sz)) for o, sz in item.get("watch_data_offsets", [])]
+            out[fname].append(
+                TestVector(
+                    args=args,
+                    initial_regs=init_regs,
+                    watch_data_offsets=watch,
+                    label=str(item.get("label", "")),
+                )
+            )
+    return out
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    decompiled = decompile_program(program, xref_db, functions, style="c", sig_matcher=matcher)
+    custom_vectors = _load_vectors_json(args.vectors) if args.vectors else {}
+
+    targets: list[FunctionInfo] = []
+    if args.func:
+        fn = _resolve_func_selector(args.func, functions)
+        if fn is None:
+            print(f"Error: function {args.func!r} not found", file=sys.stderr)
+            return 1
+        targets = [fn]
+    else:
+        # Verify all non-runtime, non-nested-inner user functions by default
+        targets = [
+            functions[a]
+            for a in sorted(functions.keys())
+            if not functions[a].runtime_helper and not functions[a].is_nested
+        ]
+
+    reports = []
+    all_passed = True
+    for fn in targets:
+        vecs = custom_vectors.get(fn.name) or _auto_generate_vectors(fn, count=args.cases, seed=args.seed)
+        rep = verify_function_differential(program, decompiled, fn.flat_addr, vecs)
+        reports.append(rep)
+        if not rep.passed:
+            all_passed = False
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "all_passed": all_passed,
+                    "functions_verified": len(reports),
+                    "reports": [r.to_dict() for r in reports],
+                },
+                indent=2,
+            )
+        )
+    else:
+        for r in reports:
+            tag = "PASS" if r.passed else "FAIL"
+            print(f"[{tag}] {r.func_name:30s} ({r.passed_cases}/{r.total_cases} cases)")
+            if not r.passed:
+                for m in r.mismatches[:3]:
+                    print(f"       mismatch: {m}")
+        total_p = sum(r.passed_cases for r in reports)
+        total_c = sum(r.total_cases for r in reports)
+        print(f"\nVerified {len(reports)} functions: {total_p}/{total_c} cases passed (all_passed={all_passed})")
+
+    return 0 if all_passed else 1
+
+
+def _cmd_export_ghidra(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, _ = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    res = export_ghidra_bundle(program, xref_db, functions, args.out)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Exported Ghidra bundle to {res['out_dir']}:")
+        print(f"  JSON metadata: {res['bundle_json']}")
+        print(f"  Import script: {res['ghidra_script']}")
+        print(f"  Regions: {res['regions_exported']} | Functions: {res['functions_exported']} | XRefs: {res['xrefs_exported']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dos16re",
+        description="16-bit DOS + RTLink Overlay + 1988 Microsoft Pascal Reverse-Engineering & Decompilation Pipeline",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def _add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("target", help="Path to 16-bit DOS .EXE or live dump manifest .JSON")
+        p.add_argument("--overlay-file", default=None, help="Optional companion .OVL/.OVR overlay file")
+        p.add_argument("--thunk-patterns", default=None, help="Optional YAML/JSON custom RTLink thunk patterns")
+        p.add_argument("--trace", default=None, help="Optional dynamic execution trace JSON (DOSBox-X / Unicorn)")
+        p.add_argument("--sigs", default=None, help="Optional extra MS Pascal runtime helper signature YAML/JSON")
+
+    p_ins = sub.add_parser("inspect", help="Inspect DOS MZ/dump structure, overlays, thunks, and Pascal functions")
+    _add_common(p_ins)
+    p_ins.add_argument("--json", action="store_true", help="Output JSON")
+    p_ins.set_defaults(func_handler=_cmd_inspect)
+
+    p_flt = sub.add_parser("flatten", help="Flatten RTLink overlays into non-overlapping virtual regions and resolve thunks")
+    _add_common(p_flt)
+    p_flt.add_argument("--out", default=None, help="Optional output directory for flattened .bin files and map JSON")
+    p_flt.add_argument("--json", action="store_true", help="Output JSON")
+    p_flt.set_defaults(func_handler=_cmd_flatten)
+
+    p_xr = sub.add_parser("xrefs", help="Query cross-references, strings, call graph, and indirect memory accesses")
+    _add_common(p_xr)
+    p_xr.add_argument("--string", default=None, help="Search discovered Pascal LSTRING/C strings by substring")
+    p_xr.add_argument("--to", default=None, help="Filter XREFs targeting a specific function name or flat address")
+    p_xr.add_argument("--unresolved", action="store_true", help="Show only unresolved indirect memory XREFs")
+    p_xr.add_argument("--json", action="store_true", help="Output JSON")
+    p_xr.set_defaults(func_handler=_cmd_xrefs)
+
+    p_dec = sub.add_parser("decompile", help="Decompile 16-bit DOS/RTLink/MS Pascal code into readable C- or Pascal-like code")
+    _add_common(p_dec)
+    p_dec.add_argument("--func", default=None, help="Decompile a single function by name or flat address")
+    p_dec.add_argument("--overlay", type=int, default=None, help="Filter decompilation to a specific overlay_id")
+    p_dec.add_argument("--style", choices=["c", "pascal"], default="c", help="Output language style (default: c)")
+    p_dec.add_argument("--out", default=None, help="Output file (with --func) or directory (batch mode)")
+    p_dec.set_defaults(func_handler=_cmd_decompile)
+
+    p_ver = sub.add_parser("verify", help="Run differential verification comparing emitted C code against the 16-bit Unicorn oracle")
+    _add_common(p_ver)
+    p_ver.add_argument("--func", default=None, help="Verify a single function by name or flat address")
+    p_ver.add_argument("--vectors", default=None, help="Optional JSON file of explicit test vectors")
+    p_ver.add_argument("--cases", type=int, default=6, help="Number of auto-generated test cases per function (default: 6)")
+    p_ver.add_argument("--seed", type=int, default=1988, help="PRNG seed for auto-generated test cases")
+    p_ver.add_argument("--json", action="store_true", help="Output JSON")
+    p_ver.set_defaults(func_handler=_cmd_verify)
+
+    p_gh = sub.add_parser("export-ghidra", help="Export flattened overlay map, resolved thunks, and Ghidra import script")
+    _add_common(p_gh)
+    p_gh.add_argument("--out", required=True, help="Output directory for Ghidra bundle & import script")
+    p_gh.add_argument("--json", action="store_true", help="Output JSON summary")
+    p_gh.set_defaults(func_handler=_cmd_export_ghidra)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func_handler(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
