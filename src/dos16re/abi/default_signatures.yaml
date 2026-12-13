@@ -1,0 +1,148 @@
+# Built-in 1988 Microsoft Pascal 4.0 & 16-bit DOS Runtime Helper Signatures
+# Users can pass additional YAML/JSON files via `--sigs` to extend or override these.
+signatures:
+  # --- 4-byte REAL (IEEE-754 single / MS REAL4) helpers ---
+  - name: PAS_R4_ADD
+    category: real4_math
+    semantic_op: r4_add
+    return_type: float
+    arity: 2
+    param_types: [float, float]
+    pattern_hex: "55 89 E5 CD 34"
+    heuristic_int: [0x34, 0x01]
+    description: "MS Pascal 4-byte REAL addition (a + b)"
+
+  - name: PAS_R4_SUB
+    category: real4_math
+    semantic_op: r4_sub
+    return_type: float
+    arity: 2
+    param_types: [float, float]
+    pattern_hex: "55 89 E5 CD 34"
+    heuristic_int: [0x34, 0x02]
+    description: "MS Pascal 4-byte REAL subtraction (a - b)"
+
+  - name: PAS_R4_MUL
+    category: real4_math
+    semantic_op: r4_mul
+    return_type: float
+    arity: 2
+    param_types: [float, float]
+    pattern_hex: "55 89 E5 CD 34"
+    heuristic_int: [0x34, 0x03]
+    description: "MS Pascal 4-byte REAL multiplication (a * b)"
+
+  - name: PAS_R4_DIV
+    category: real4_math
+    semantic_op: r4_div
+    return_type: float
+    arity: 2
+    param_types: [float, float]
+    pattern_hex: "55 89 E5 CD 34"
+    heuristic_int: [0x34, 0x04]
+    description: "MS Pascal 4-byte REAL division (a / b)"
+
+  - name: PAS_R4_ROUND
+    category: real4_math
+    semantic_op: r4_round
+    return_type: int16_t
+    arity: 1
+    param_types: [float]
+    pattern_hex: "55 89 E5 CD 34"
+    heuristic_int: [0x34, 0x05]
+    description: "MS Pascal 4-byte REAL round-to-nearest int16"
+
+  - name: PAS_R4_CMP
+    category: real4_math
+    semantic_op: r4_cmp
+    return_type: int16_t
+    arity: 2
+    param_types: [float, float]
+    pattern_hex: "55 89 E5 CD 34"
+    heuristic_int: [0x34, 0x06]
+    description: "MS Pascal 4-byte REAL compare (-1, 0, +1)"
+
+  # --- 8-byte REAL / DOUBLE (IEEE-754 double / MS REAL8) helpers ---
+  - name: PAS_R8_ADD
+    category: real8_math
+    semantic_op: r8_add
+    return_type: double
+    arity: 2
+    param_types: [double, double]
+    heuristic_int: [0x35, 0x01]
+    description: "MS Pascal 8-byte REAL8/DOUBLE addition (a + b)"
+
+  - name: PAS_R8_MUL
+    category: real8_math
+    semantic_op: r8_mul
+    return_type: double
+    arity: 2
+    param_types: [double, double]
+    heuristic_int: [0x35, 0x03]
+    description: "MS Pascal 8-byte REAL8/DOUBLE multiplication (a * b)"
+
+  - name: PAS_R8_ROUND
+    category: real8_math
+    semantic_op: r8_round
+    return_type: int32_t
+    arity: 1
+    param_types: [double]
+    heuristic_int: [0x35, 0x05]
+    description: "MS Pascal 8-byte REAL8/DOUBLE round-to-nearest int32"
+
+  # --- Fixed-point / scaled decimal rounding helper (common in 1988 DOS financial/insurance apps) ---
+  - name: PAS_FIXED_ROUND
+    category: real4_math
+    semantic_op: fixed_round
+    return_type: int16_t
+    arity: 2
+    param_types: [int32_t, int16_t]
+    heuristic_tag: "fixed_round"
+    description: "Half-away-from-zero fixed-point scaled rounding helper"
+
+  # --- Length-prefixed Pascal LSTRING helpers ---
+  - name: PAS_LSTR_LEN
+    category: lstring
+    semantic_op: lstr_len
+    return_type: uint8_t
+    arity: 1
+    param_types: ["const uint8_t*"]
+    heuristic_tag: "lstr_len"
+    description: "Extract length prefix byte from MS Pascal LSTRING"
+
+  - name: PAS_LSTR_EQ
+    category: lstring
+    semantic_op: lstr_eq
+    return_type: int16_t
+    arity: 2
+    param_types: ["const uint8_t*", "const uint8_t*"]
+    heuristic_tag: "lstr_eq"
+    description: "Compare two length-prefixed MS Pascal LSTRINGs for equality"
+
+  - name: PAS_LSTR_CMP
+    category: lstring
+    semantic_op: lstr_cmp
+    return_type: int16_t
+    arity: 2
+    param_types: ["const uint8_t*", "const uint8_t*"]
+    heuristic_tag: "lstr_cmp"
+    description: "Lexicographical compare of two MS Pascal LSTRINGs"
+
+  # --- DOS INT 21h / BIOS I/O wrappers ---
+  - name: DOS_INT21_PRINT
+    category: dos_io
+    semantic_op: dos_print
+    return_type: void
+    arity: 1
+    param_types: ["const char*"]
+    heuristic_tag: "int21_print"
+    description: "DOS INT 21h AH=09h/40h output wrapper"
+
+  - name: DOS_BIOS_VIDEO
+    category: dos_io
+    semantic_op: dos_video
+    return_type: void
+    arity: 1
+    param_types: [uint16_t]
+    heuristic_tag: "int10_video"
+    description: "BIOS INT 10h screen / popup wrapper"
