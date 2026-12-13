@@ -1,0 +1,11 @@
+# 10-line Layer 1+2 acceptance smoke test template.
+# Replace MAIN MENU with a real heading from ISI\SYSTEM\AC3.EXE.
+timeout 120
+settle 300
+poll on
+wait MAIN MENU
+snap main
+key down enter
+idle
+snap next
+exit

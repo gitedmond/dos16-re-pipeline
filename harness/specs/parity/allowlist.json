@@ -1,0 +1,7 @@
+{
+  "banner_patterns": [
+    "^\\s*\\[?\\s*MODERN\\s+(BUILD|DEV)\\b"
+  ],
+  "screens": {},
+  "colour": {}
+}
