@@ -1,0 +1,213 @@
+"""RTLink overlay flattener: maps overlapping 16-bit overlays into a flat 32-bit address space."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from dos16re.models import BinaryImage, FlatRegion, OverlayDescriptor, ThunkEntry
+
+RESIDENT_FLAT_BASE = 0x0001_0000
+DATA_FLAT_BASE = 0x0002_0000
+OVERLAY_FLAT_BASE_START = 0x0010_0000
+OVERLAY_FLAT_STRIDE = 0x0001_0000  # 64 KiB per overlay (exact 16-bit segment ceiling)
+
+
+@dataclass
+class FlattenedProgram:
+    """A de-segmented, non-overlapping representation of a 16-bit DOS + RTLink program."""
+
+    image: BinaryImage
+    resident_region: FlatRegion
+    data_region: FlatRegion
+    overlay_regions: dict[int, FlatRegion]
+    all_regions: list[FlatRegion]
+    thunks: list[ThunkEntry]
+    thunk_by_flat_addr: dict[int, ThunkEntry]
+    thunk_by_resident_offset: dict[int, ThunkEntry]
+    unresolved_thunks: list[ThunkEntry] = field(default_factory=list)
+    symbols_by_flat_addr: dict[int, str] = field(default_factory=dict)
+    flat_addr_by_symbol: dict[str, int] = field(default_factory=dict)
+
+    def region_for_flat_addr(self, addr: int) -> FlatRegion | None:
+        for reg in self.all_regions:
+            if reg.contains_flat(addr):
+                return reg
+        return None
+
+    def overlay_flat_addr(self, overlay_id: int | None, offset: int) -> int | None:
+        if overlay_id is None:
+            if 0 <= offset < self.resident_region.size:
+                return self.resident_region.flat_base + offset
+            return None
+        reg = self.overlay_regions.get(overlay_id)
+        if reg is None or not (0 <= offset < reg.size):
+            return None
+        return reg.flat_base + offset
+
+    def data_flat_addr(self, offset: int) -> int | None:
+        if 0 <= offset < self.data_region.size:
+            return self.data_region.flat_base + offset
+        return None
+
+    def provenance_for_flat_addr(self, addr: int) -> tuple[int | None, int, int]:
+        """Return `(overlay_id, orig_seg, orig_off)` for a flattened address."""
+        reg = self.region_for_flat_addr(addr)
+        if reg is None:
+            return (None, 0, addr & 0xFFFF)
+        return (reg.overlay_id, reg.runtime_segment, addr - reg.flat_base)
+
+    def resolve_call_target(
+        self,
+        caller_region: FlatRegion,
+        target_offset: int,
+        target_segment: int | None = None,
+    ) -> tuple[int | None, ThunkEntry | None]:
+        """Resolve a near or far call target into a flattened address, chasing RTLink thunks."""
+        if target_segment is None:
+            # Near call within caller's region (or thunk table if caller is resident)
+            cand_flat = caller_region.flat_base + (target_offset & 0xFFFF)
+            if cand_flat in self.thunk_by_flat_addr:
+                thunk = self.thunk_by_flat_addr[cand_flat]
+                return thunk.resolved_flat_addr, thunk
+            if caller_region.contains_flat(cand_flat):
+                return cand_flat, None
+            return None, None
+
+        # Far call: check resident segment (including thunk table) first
+        if target_segment == self.resident_region.runtime_segment:
+            cand_flat = self.resident_region.flat_base + (target_offset & 0xFFFF)
+            if cand_flat in self.thunk_by_flat_addr:
+                thunk = self.thunk_by_flat_addr[cand_flat]
+                return thunk.resolved_flat_addr, thunk
+            if self.resident_region.contains_flat(cand_flat):
+                return cand_flat, None
+
+        # Check if caller calls within its own overlay's runtime segment
+        if caller_region.kind == "overlay" and target_segment == caller_region.runtime_segment:
+            cand_flat = caller_region.flat_base + (target_offset & 0xFFFF)
+            if caller_region.contains_flat(cand_flat):
+                return cand_flat, None
+
+        # Check unique overlay matching runtime_segment (if non-overlapping)
+        matching_ovls = [
+            reg for reg in self.overlay_regions.values() if reg.runtime_segment == target_segment
+        ]
+        if len(matching_ovls) == 1 and 0 <= target_offset < matching_ovls[0].size:
+            return matching_ovls[0].flat_base + target_offset, None
+
+        return None, None
+
+    def summary(self) -> dict[str, Any]:
+        resolved_count = sum(1 for t in self.thunks if t.resolved_flat_addr is not None)
+        return {
+            "source_path": self.image.source_path,
+            "source_kind": self.image.source_kind,
+            "packer_detected": self.image.packer_detected,
+            "unpacked": self.image.unpacked,
+            "resident_region": self.resident_region.to_dict(),
+            "data_region": self.data_region.to_dict(),
+            "overlay_count": len(self.overlay_regions),
+            "overlays": [r.to_dict() for r in self.overlay_regions.values()],
+            "thunk_total": len(self.thunks),
+            "thunk_resolved": resolved_count,
+            "thunk_unresolved": len(self.unresolved_thunks),
+            "thunks": [t.to_dict() for t in self.thunks],
+        }
+
+
+def flatten_program(image: BinaryImage) -> FlattenedProgram:
+    """Flatten a 16-bit DOS + RTLink program into a non-overlapping 32-bit address map."""
+    resident_region = FlatRegion(
+        region_id="resident",
+        kind="resident",
+        overlay_id=None,
+        flat_base=RESIDENT_FLAT_BASE,
+        size=len(image.resident_code),
+        runtime_segment=image.load_segment,
+        data=image.resident_code,
+        pool_id=0,
+    )
+
+    data_region = FlatRegion(
+        region_id="data",
+        kind="data",
+        overlay_id=None,
+        flat_base=DATA_FLAT_BASE,
+        size=len(image.data_bytes),
+        runtime_segment=image.data_segment,
+        data=image.data_bytes,
+        pool_id=0,
+    )
+
+    overlay_regions: dict[int, FlatRegion] = {}
+    sorted_overlays: list[OverlayDescriptor] = sorted(image.overlays, key=lambda o: o.overlay_id)
+    for ovl in sorted_overlays:
+        flat_base = OVERLAY_FLAT_BASE_START + ovl.overlay_id * OVERLAY_FLAT_STRIDE
+        overlay_regions[ovl.overlay_id] = FlatRegion(
+            region_id=f"ovl{ovl.overlay_id}",
+            kind="overlay",
+            overlay_id=ovl.overlay_id,
+            flat_base=flat_base,
+            size=len(ovl.code),
+            runtime_segment=ovl.runtime_segment,
+            data=ovl.code,
+            pool_id=ovl.pool_id,
+        )
+
+    all_regions = [resident_region, data_region, *overlay_regions.values()]
+
+    thunk_by_flat: dict[int, ThunkEntry] = {}
+    thunk_by_res_off: dict[int, ThunkEntry] = {}
+    unresolved: list[ThunkEntry] = []
+
+    for thunk in image.thunks:
+        res_flat = resident_region.flat_base + thunk.resident_offset
+        ovl_reg = overlay_regions.get(thunk.target_overlay_id)
+        if ovl_reg is not None and 0 <= thunk.target_offset < ovl_reg.size:
+            thunk.resolved_flat_addr = ovl_reg.flat_base + thunk.target_offset
+            if not thunk.target_name:
+                thunk.target_name = f"ovl{thunk.target_overlay_id}_sub_{thunk.target_offset:04X}"
+        else:
+            thunk.resolved_flat_addr = None
+            unresolved.append(thunk)
+        thunk_by_flat[res_flat] = thunk
+        thunk_by_res_off[thunk.resident_offset] = thunk
+
+    # Resolve any optional symbols provided in metadata/manifest
+    symbols_by_flat: dict[int, str] = {}
+    flat_by_symbol: dict[str, int] = {}
+    for sym_name, sym_info in image.symbols.items():
+        kind = sym_info.get("kind", "code")
+        off_raw = sym_info.get("offset", 0)
+        off = int(off_raw, 16) if isinstance(off_raw, str) else int(off_raw)
+        if kind == "data":
+            faddr = data_region.flat_base + off
+        elif "overlay_id" in sym_info and sym_info["overlay_id"] is not None:
+            ovl_id = int(sym_info["overlay_id"])
+            reg = overlay_regions.get(ovl_id)
+            faddr = (reg.flat_base + off) if reg else None
+        else:
+            faddr = resident_region.flat_base + off
+        if faddr is not None:
+            symbols_by_flat[faddr] = sym_name
+            flat_by_symbol[sym_name] = faddr
+
+    # Propagate known target names onto thunks
+    for thunk in image.thunks:
+        if thunk.resolved_flat_addr is not None and thunk.resolved_flat_addr in symbols_by_flat:
+            thunk.target_name = symbols_by_flat[thunk.resolved_flat_addr]
+
+    return FlattenedProgram(
+        image=image,
+        resident_region=resident_region,
+        data_region=data_region,
+        overlay_regions=overlay_regions,
+        all_regions=all_regions,
+        thunks=list(image.thunks),
+        thunk_by_flat_addr=thunk_by_flat,
+        thunk_by_resident_offset=thunk_by_res_off,
+        unresolved_thunks=unresolved,
+        symbols_by_flat_addr=symbols_by_flat,
+        flat_addr_by_symbol=flat_by_symbol,
+    )
