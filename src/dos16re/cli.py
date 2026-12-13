@@ -986,6 +986,40 @@ def _cmd_export_ghidra(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_recover_schema(args: argparse.Namespace) -> int:
+    from dos16re.query.schema_recovery import (
+        export_recovered_schemas,
+        infer_file_record_schemas,
+        parse_fileio_log,
+    )
+
+    _image, program, xrefs, functions, _enrichment, _matcher = _load_pipeline(
+        args.target,
+        trace_path=getattr(args, "trace", None),
+        sigs_path=getattr(args, "sigs", None),
+    )
+    events = parse_fileio_log(args.fileio)
+    schemas = infer_file_record_schemas(
+        program,
+        xrefs,
+        functions,
+        events,
+        data_dir=args.data_dir,
+    )
+    if args.out:
+        payload = export_recovered_schemas(schemas, args.out, fmt=args.format)
+    else:
+        payload = {"schema_count": len(schemas), "files_written": [], "schemas": [s.to_dict() for s in schemas]}
+
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "recover-schema", "data": payload}, indent=2))
+    else:
+        print(f"Recovered {len(schemas)} binary file schema(s):")
+        for s in schemas:
+            print(f"  {s.filename}: header={s.header_size}B record={s.record_size}B fields={len(s.fields)}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dos16re",
@@ -1104,6 +1138,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--out", default=None, help="Output YAML signature file path")
     p_ls.add_argument("--json", action="store_true", help="Output JSON")
     p_ls.set_defaults(func_handler=_cmd_learn_sigs)
+
+    p_rs = sub.add_parser("recover-schema", help="Recover on-disk binary record schemas from INT 21h fileio.log + code analysis")
+    _add_common(p_rs)
+    p_rs.add_argument("--fileio", required=True, help="Path to fileio.log emitted by iw_automation.cpp")
+    p_rs.add_argument("--data-dir", default=None, help="Optional directory containing sample binary data files for type refinement")
+    p_rs.add_argument("--format", choices=["json", "python", "ksy", "c", "all"], default="all", help="Schema export format (default: all)")
+    p_rs.add_argument("--out", default=None, help="Optional output directory for generated schema files")
+    p_rs.add_argument("--json", action="store_true", help="Output JSON")
+    p_rs.set_defaults(func_handler=_cmd_recover_schema)
 
     p_ww = sub.add_parser("who-writes", help="Find all static and trace-confirmed instructions that write to <seg:off | DS:off>")
     _add_common(p_ww)
