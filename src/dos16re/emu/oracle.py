@@ -386,11 +386,36 @@ class Dos16Oracle:
 
         uc.hook_add(UC_HOOK_INTR, _hook_intr)
 
-        # Code execution hook: enforce instruction budget, stop at HLT, record trace events
+        # Collect RTLink E8/EA/idx overlay manager offsets so E8/EA/idx thunks swap overlays live!
+        rtlink_mgr_phys: set[int] = {
+            res_phys + t.manager_offset
+            for t in self.program.thunks
+            if t.manager_offset is not None
+        }
+
+        # Code execution hook: enforce instruction budget, stop at HLT, handle RTLink E8/EA mgr, record traces
         def _hook_code(u: Uc, address: int, size: int, _user_data: Any) -> None:
             if address == _HALT_PHYS or (not is_far and address == ((start_seg << 4) + 0xFF80)):
                 u.emu_stop()
                 return
+            if address in rtlink_mgr_phys:
+                # Entered RTLink overlay manager from `E8 rel16` inside a thunk stub:
+                # Stack top = near return IP (entry_off + 3); below it = caller's far (IP, CS)
+                ss = u.reg_read(UC_X86_REG_SS) & 0xFFFF
+                cur_sp = u.reg_read(UC_X86_REG_SP) & 0xFFFF
+                near_ret = struct.unpack("<H", bytes(u.mem_read((ss << 4) + cur_sp, 2)))[0]
+                entry_off = (near_ret - 3) & 0xFFFF
+                thunk = self.program.thunk_by_resident_offset.get(entry_off)
+                if thunk is not None:
+                    new_sp = (cur_sp + 2) & 0xFFFF
+                    u.reg_write(UC_X86_REG_SP, new_sp)
+                    caller_ip, caller_cs = struct.unpack("<HH", bytes(u.mem_read((ss << 4) + new_sp, 4)))
+                    overlay_stack.append((active_overlay_id[0], caller_cs, caller_ip))
+                    u.mem_write((ss << 4) + new_sp, struct.pack("<HH", _RET_TRAMP_OFF, res_reg.runtime_segment))
+                    new_cs = _load_overlay(thunk.target_overlay_id)
+                    u.reg_write(UC_X86_REG_CS, new_cs)
+                    u.reg_write(UC_X86_REG_IP, thunk.target_offset)
+                    return
             insn_count[0] += 1
             if insn_count[0] > max_insns:
                 u.emu_stop()

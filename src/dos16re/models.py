@@ -91,8 +91,58 @@ class RelocationEntry:
 
 
 @dataclass
+class OverlaySolveReport:
+    """Confidence report from solving an overlay's raw file offset via prologue alignment."""
+
+    overlay_id: int
+    source_file: str
+    solved_file_offset: int
+    agreed_count: int
+    total_targets: int
+    confidence: float
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+    ambiguous_candidates: list[int] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "overlay_id": self.overlay_id,
+            "source_file": self.source_file,
+            "solved_file_offset": f"0x{self.solved_file_offset:X}",
+            "agreed_count": self.agreed_count,
+            "total_targets": self.total_targets,
+            "confidence": round(self.confidence, 4),
+            "conflicts": self.conflicts,
+            "ambiguous_candidates": [f"0x{c:X}" for c in self.ambiguous_candidates],
+        }
+
+
+@dataclass
+class DumpMapping:
+    """Identifies which overlay(s) were resident at each 16-bit segment in a specific memory dump."""
+
+    dump_id: str
+    dump_path: str
+    cs: int
+    ds: int
+    ss: int
+    resident_overlays: dict[int, int] = field(default_factory=dict)  # runtime_seg -> overlay_id
+    match_scores: dict[int, float] = field(default_factory=dict)     # runtime_seg -> score
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dump_id": self.dump_id,
+            "dump_path": self.dump_path,
+            "cs": f"0x{self.cs:04X}",
+            "ds": f"0x{self.ds:04X}",
+            "ss": f"0x{self.ss:04X}",
+            "resident_overlays": {f"0x{s:04X}": ovl for s, ovl in self.resident_overlays.items()},
+            "match_scores": {f"0x{s:04X}": round(sc, 4) for s, sc in self.match_scores.items()},
+        }
+
+
+@dataclass
 class OverlayDescriptor:
-    """Describes one RTLink / DOS overlay code block."""
+    """Describes one RTLink / DOS / Borland overlay code block."""
 
     overlay_id: int
     name: str
@@ -103,6 +153,8 @@ class OverlayDescriptor:
     code: bytes
     relocations: list[RelocationEntry] = field(default_factory=list)
     entry_points: list[int] = field(default_factory=list)
+    source_file: str = ""
+    solve_report: OverlaySolveReport | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -113,15 +165,17 @@ class OverlayDescriptor:
             "runtime_segment": self.runtime_segment,
             "file_offset": self.file_offset,
             "size": self.size,
+            "source_file": self.source_file,
             "relocation_count": len(self.relocations),
             "entry_points": [f"0x{ep:04X}" for ep in self.entry_points],
+            "solve_report": self.solve_report.to_dict() if self.solve_report else None,
             "metadata": self.metadata,
         }
 
 
 @dataclass
 class ThunkEntry:
-    """Describes an RTLink / INT 3Fh thunk stub redirecting into an overlay."""
+    """Describes an RTLink (`E8/EA/idx` or `INT 3Fh`) or Borland VROOMM thunk stub."""
 
     thunk_id: int
     resident_segment: int
@@ -132,6 +186,8 @@ class ThunkEntry:
     target_offset: int
     resolved_flat_addr: int | None = None
     target_name: str | None = None
+    manager_offset: int | None = None
+    target_seg: int | None = None
 
     @property
     def resident_addr(self) -> SegAddr:
@@ -145,6 +201,8 @@ class ThunkEntry:
             "pattern_name": self.pattern_name,
             "target_overlay_id": self.target_overlay_id,
             "target_offset": f"0x{self.target_offset:04X}",
+            "target_seg": f"0x{self.target_seg:04X}" if self.target_seg is not None else None,
+            "manager_offset": f"0x{self.manager_offset:04X}" if self.manager_offset is not None else None,
             "resolved_flat_addr": (
                 f"0x{self.resolved_flat_addr:08X}"
                 if self.resolved_flat_addr is not None
@@ -170,7 +228,11 @@ class BinaryImage:
     thunks: list[ThunkEntry] = field(default_factory=list)
     entry_point: SegAddr = field(default_factory=lambda: SegAddr(0, 0))
     packer_detected: str | None = None
+    packer_status: str = "unpacked"  # "unpacked", "packed_use_dump", "unpacked_hook"
     unpacked: bool = False
+    target_kind: str = "dos16_rtlink"  # "dos16_rtlink", "dos16_mslink", "dos16_borland", "dos16_msc", "clipper_pcode_vm", "ms_pascal_pcode"
+    dumps: list[DumpMapping] = field(default_factory=list)
+    rtl_paths: list[str] = field(default_factory=list)
     symbols: dict[str, dict[str, Any]] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -328,7 +390,7 @@ class FunctionInfo:
 
 @dataclass
 class TraceMemAccess:
-    """Single observed dynamic memory access (from Unicorn or DOSBox-X trace)."""
+    """Single observed dynamic memory access (from Unicorn, DOSBox-X log, or JSONL trace)."""
 
     pc_overlay_id: int | None
     pc_seg: int
@@ -344,9 +406,13 @@ class TraceMemAccess:
     value: int
     struct_name: str | None = None
     field_name: str | None = None
+    seq: int | None = None
+    dump_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "seq": self.seq,
+            "dump_id": self.dump_id,
             "pc_overlay_id": self.pc_overlay_id,
             "pc": f"{self.pc_seg:04X}:{self.pc_off:04X}",
             "access_kind": self.access_kind,
@@ -379,3 +445,5 @@ class TraceEvent:
     mem_accesses: list[TraceMemAccess] = field(default_factory=list)
     target_overlay_id: int | None = None
     target_off: int | None = None
+    seq: int | None = None
+    dump_id: str | None = None

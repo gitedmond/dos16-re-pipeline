@@ -5,19 +5,32 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from dos16re.ingest.dump_loader import load_live_dump, load_trace_json, save_trace_json
+from dos16re.ingest.dump_loader import (
+    import_dosbox_x_log,
+    load_live_dump,
+    load_trace_json,
+    save_trace_json,
+    save_trace_jsonl,
+)
+from dos16re.ingest.manifest_builder import DumpSpec, build_manifest_from_dumps, parse_dump_cli_arg
 from dos16re.ingest.mz import (
     DEFAULT_UNPACKER_REGISTRY,
     UnpackerRegistry,
     apply_relocations,
+    packer_advice,
     parse_mz_header,
     parse_relocations,
 )
 from dos16re.ingest.rtlink import (
     CustomThunkPattern,
+    build_rtlink_e8_ea_thunk,
+    extract_solved_overlays,
+    identify_dump_residents,
     load_custom_thunk_patterns,
     parse_rtlink_overlay_container,
+    scan_rtlink_e8_ea_thunks,
     scan_thunk_table,
+    solve_overlay_file_offsets,
 )
 from dos16re.models import BinaryImage, SegAddr, TraceEvent
 
@@ -30,7 +43,7 @@ def load_target(
     trace_path: str | Path | None = None,
     unpacker_registry: UnpackerRegistry | None = None,
 ) -> tuple[BinaryImage, list[TraceEvent]]:
-    """Load either a 16-bit DOS MZ binary (with RTLink overlays) or a live dump JSON manifest."""
+    """Load either a 16-bit DOS MZ binary (with RTLink/Borland/MS overlays) or a live dump JSON manifest."""
     path = Path(target_path)
     patterns = load_custom_thunk_patterns(thunk_patterns_path) if thunk_patterns_path else None
 
@@ -44,6 +57,7 @@ def load_target(
     header = parse_mz_header(raw)
     registry = unpacker_registry or DEFAULT_UNPACKER_REGISTRY
     unpacked_raw, packer_name, was_unpacked = registry.try_unpack(raw, header)
+    p_status, p_msg = packer_advice(packer_name, was_unpacked)
     if was_unpacked:
         raw = unpacked_raw
         header = parse_mz_header(raw)
@@ -52,25 +66,32 @@ def load_target(
     raw_image = raw[header.header_size : header.image_end_offset]
     relocated_image = apply_relocations(raw_image, relocs, load_segment)
 
-    # Check for appended overlays inside the EXE or companion .OVL/.OVR file
+    # Check for appended overlays inside the EXE or companion .OVL/.OVR/.RTL file
     trailing = raw[header.image_end_offset :]
-    overlays = parse_rtlink_overlay_container(trailing, base_file_offset=header.image_end_offset)
+    overlays = parse_rtlink_overlay_container(
+        trailing,
+        base_file_offset=header.image_end_offset,
+        source_file=path.name,
+    )
 
     if not overlays:
         ovl_candidates: list[Path] = []
         if overlay_file:
             ovl_candidates.append(Path(overlay_file))
         else:
-            for ext in (".ovl", ".OVL", ".ovr", ".OVR"):
+            for ext in (".ovl", ".OVL", ".ovr", ".OVR", ".rtl", ".RTL"):
                 cand = path.with_suffix(ext)
                 if cand.exists():
                     ovl_candidates.append(cand)
         for cand in ovl_candidates:
-            overlays.extend(parse_rtlink_overlay_container(cand.read_bytes(), base_file_offset=0))
+            overlays.extend(
+                parse_rtlink_overlay_container(cand.read_bytes(), base_file_offset=0, source_file=cand.name)
+            )
 
-    # Optional sidecar metadata JSON (e.g. for data_segment offset or known symbols)
     sidecar = path.with_suffix(".meta.json")
     meta = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {}
+    if p_status == "packed_use_dump":
+        meta["packer_advice"] = p_msg
 
     data_offset = int(meta.get("data_offset", len(relocated_image)))
     resident_code = relocated_image[:data_offset]
@@ -96,6 +117,22 @@ def load_target(
         thunk_region_bounds=thunk_bounds,
     )
 
+    # If thunks were found (e.g. real E8/EA/idx table) and raw overlays exist after MZ or in .RTL, solve them!
+    if thunks and not overlays:
+        src_blobs: dict[str, bytes] = {path.name: raw}
+        min_starts: dict[str, int] = {path.name: header.image_end_offset}
+        if overlay_file and Path(overlay_file).exists():
+            of = Path(overlay_file)
+            src_blobs[of.name] = of.read_bytes()
+            min_starts[of.name] = 0
+        for ext in (".rtl", ".RTL", ".ovl", ".OVL"):
+            cand = path.with_suffix(ext)
+            if cand.exists() and cand.name not in src_blobs:
+                src_blobs[cand.name] = cand.read_bytes()
+                min_starts[cand.name] = 0
+        solve_reps = solve_overlay_file_offsets(src_blobs, thunks, align=16, min_start_by_source=min_starts)
+        overlays = extract_solved_overlays(src_blobs, solve_reps, thunks)
+
     image = BinaryImage(
         source_path=str(path),
         source_kind="mz_binary",
@@ -109,6 +146,7 @@ def load_target(
         thunks=thunks,
         entry_point=SegAddr(load_segment + header.initial_cs, header.initial_ip),
         packer_detected=packer_name,
+        packer_status=p_status,
         unpacked=was_unpacked,
         symbols=dict(meta.get("symbols", {})),
         metadata=meta,
@@ -123,6 +161,16 @@ __all__ = [
     "load_live_dump",
     "load_trace_json",
     "save_trace_json",
+    "save_trace_jsonl",
+    "import_dosbox_x_log",
+    "DumpSpec",
+    "build_manifest_from_dumps",
+    "parse_dump_cli_arg",
     "CustomThunkPattern",
     "load_custom_thunk_patterns",
+    "build_rtlink_e8_ea_thunk",
+    "scan_rtlink_e8_ea_thunks",
+    "solve_overlay_file_offsets",
+    "extract_solved_overlays",
+    "identify_dump_residents",
 ]

@@ -9,3 +9,5 @@ build/
 *.tmp
 *.log
 out/
+fixtures/generated/real_rtlink/
+fixtures/generated/other_targets/

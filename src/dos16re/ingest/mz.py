@@ -78,7 +78,7 @@ DEFAULT_UNPACKER_REGISTRY = UnpackerRegistry()
 
 
 def detect_known_packer_signature(raw: bytes, header: MZHeader) -> str | None:
-    """Detect common historical 16-bit DOS packers via header/stub signatures."""
+    """Detect historical or custom 16-bit DOS packers (reports packer name; does not unpack unknown packers)."""
     header_area = raw[: min(len(raw), max(header.header_size, 0x40))]
     entry_linear = header.header_size + ((header.initial_cs & 0xFFFF) << 4) + (header.initial_ip & 0xFFFF)
     stub = raw[entry_linear : entry_linear + 96] if 0 <= entry_linear < len(raw) else b""
@@ -93,9 +93,46 @@ def detect_known_packer_signature(raw: bytes, header: MZHeader) -> str | None:
         return "EXEPACK"
     if b"dlz" in header_area or b"DIET" in stub:
         return "DIET"
-    if b"RTLink" in raw[: min(len(raw), 4096)] or b".RTLink" in raw[: min(len(raw), 4096)]:
-        return None  # Overlay linker, not a packer
+    if b"PACKED" in header_area or b"CUSTOMPK" in header_area or b"CUSTPK" in stub:
+        return "UNKNOWN_CUSTOM_PACKER"
+
+    # High-entropy heuristic on the MZ root image: real uncompressed 16-bit code has Shannon entropy ~4.5-6.5
+    mz_img = raw[header.header_size : header.image_end_offset]
+    if len(mz_img) >= 512:
+        ent = _shannon_entropy(mz_img)
+        if ent >= 7.35 and b"ZPK1" not in mz_img[:64]:
+            return "HIGH_ENTROPY_PACKED"
+
     return None
+
+
+def _shannon_entropy(data: bytes) -> float:
+    import math
+
+    if not data:
+        return 0.0
+    counts = [0] * 256
+    for b in data:
+        counts[b] += 1
+    n = len(data)
+    ent = 0.0
+    for c in counts:
+        if c:
+            p = c / n
+            ent -= p * math.log2(p)
+    return ent
+
+
+def packer_advice(packer_name: str | None, was_unpacked: bool) -> tuple[str, str]:
+    """Return `(packer_status, human_message)` cleanly stating 'packed, use a dump' for packed roots."""
+    if packer_name is None:
+        return "unpacked", "Unpacked MZ image."
+    if was_unpacked:
+        return "unpacked_hook", f"Unpacked via registered hook ({packer_name})."
+    return (
+        "packed_use_dump",
+        f"packed ({packer_name}), use a dump — capture a 1 MB DOSBox-X memory dump and run `dos16re build-manifest`.",
+    )
 
 
 def parse_mz_header(raw: bytes) -> MZHeader:

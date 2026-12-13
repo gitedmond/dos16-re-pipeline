@@ -71,7 +71,14 @@ def enrich_with_traces(
     observed_by_pc: dict[tuple[int, str], list[TraceMemAccess]] = {}
 
     for ev in traces:
-        pc_flat = program.overlay_flat_addr(ev.pc_overlay_id, ev.pc_off)
+        if ev.pc_overlay_id is not None:
+            pc_flat = program.overlay_flat_addr(ev.pc_overlay_id, ev.pc_off)
+        elif ev.dump_id:
+            _ovl, pc_flat = program.resolve_dump_pc(ev.dump_id, ev.pc_seg, ev.pc_off)
+        else:
+            pc_flat = program.overlay_flat_addr(None, ev.pc_off)
+            if pc_flat is None or ev.pc_seg != program.resident_region.runtime_segment:
+                _ovl, pc_flat = program.resolve_dump_pc(ev.dump_id, ev.pc_seg, ev.pc_off)
         if pc_flat is None:
             continue
         func = _find_containing_function(pc_flat, functions)
@@ -80,7 +87,12 @@ def enrich_with_traces(
             ds_enriched_funcs.add(func.flat_addr)
 
         for ma in ev.mem_accesses:
-            ma_pc_flat = program.overlay_flat_addr(ma.pc_overlay_id, ma.pc_off)
+            if ma.pc_overlay_id is not None:
+                ma_pc_flat = program.overlay_flat_addr(ma.pc_overlay_id, ma.pc_off)
+            elif ma.dump_id or ev.dump_id:
+                _ovl2, ma_pc_flat = program.resolve_dump_pc(ma.dump_id or ev.dump_id, ma.pc_seg, ma.pc_off)
+            else:
+                ma_pc_flat = pc_flat
             if ma_pc_flat is None:
                 ma_pc_flat = pc_flat
             # Attach known struct/field label if available
@@ -149,16 +161,19 @@ def enrich_with_traces(
                 "pc_flat_addr": f"0x{pc_flat:08X}",
                 "function": func.name if func else "unknown",
                 "access_kind": acc_kind,
-                "expr": f"{ma.seg_reg}:[{ma.base_reg}{ma.displacement:+d}]",
+                "expr": f"{ma.seg_reg}:[{ma.base_reg}{ma.displacement:+d}]" if ma.base_reg else f"{ma.seg_reg}:[0x{ma.effective_offset:04X}]",
                 "base_reg": ma.base_reg,
                 "base_value": ma.base_value,
                 "displacement": ma.displacement,
                 "effective_offset": eff_off,
                 "resolved_flat_addr": data_flat,
                 "size": ma.size,
+                "value": ma.value,
                 "label": label,
                 "struct_name": ma.struct_name,
                 "field_name": ma.field_name,
+                "seq": ma.seq,
+                "dump_id": ma.dump_id,
             }
             report.resolved_details.append(detail)
             report.indirect_accesses_recorded += 1

@@ -15,7 +15,12 @@ from dos16re.decompile import decompile_function, decompile_program
 from dos16re.emu import Dos16Oracle, enrich_with_traces
 from dos16re.export import export_ghidra_bundle
 from dos16re.flatten import build_xref_database, flatten_program
-from dos16re.ingest import load_target
+from dos16re.ingest import (
+    build_manifest_from_dumps,
+    import_dosbox_x_log,
+    load_target,
+    parse_dump_cli_arg,
+)
 from dos16re.models import FunctionInfo
 from dos16re.runtime_cfg import EmulationUnavailableError, set_no_emu
 from dos16re.verify import TestVector, verify_function_differential
@@ -348,6 +353,52 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0 if all_passed else 1
 
 
+def _cmd_build_manifest(args: argparse.Namespace) -> int:
+    dump_specs = [parse_dump_cli_arg(d, idx) for idx, d in enumerate(args.dump)]
+    cand_segs = [int(s, 16) if s.lower().startswith("0x") else int(s, 16) for s in (args.overlay_seg or [])]
+    res = build_manifest_from_dumps(
+        dumps=dump_specs,
+        exe_path=args.exe,
+        rtl_paths=args.rtl or [],
+        out_dir=args.out,
+        candidate_overlay_segments=cand_segs or None,
+        reloc_spec_path=args.relocs,
+        symbols_path=args.symbols,
+        trace_file=args.trace,
+    )
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "build-manifest", "data": res}, indent=2))
+    else:
+        print(f"Generated manifest: {res['manifest_path']}")
+        print(f"Packer detected:    {res['packer_detected'] or 'none'}")
+        print(f"Thunks detected:    {res['thunks_detected']}")
+        print(f"Overlays solved:    {res['overlays_solved']}")
+        for oid, sr in res["solve_reports"].items():
+            print(f"  ovl{oid}: {sr['source_file']} @ {sr['solved_file_offset']} ({sr['agreed_count']}/{sr['total_targets']}, conf={sr['confidence']})")
+        for dm in res["dumps"]:
+            print(f"  {dm['dump_id']}: residents={dm['resident_overlays']} scores={dm['match_scores']}")
+    return 0
+
+
+def _cmd_import_dosbox_log(args: argparse.Namespace) -> int:
+    count = import_dosbox_x_log(args.log_file, args.out, dump_id=args.dump_id)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "ok": True,
+                    "command": "import-dosbox-log",
+                    "data": {"log_file": args.log_file, "out_jsonl": args.out, "records_written": count},
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"Imported {count} watch records from {args.log_file} -> {args.out}")
+    return 0
+
+
 def _cmd_export_ghidra(args: argparse.Namespace) -> int:
     _, program, xref_db, functions, _, _ = _load_pipeline(
         args.target,
@@ -422,6 +473,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--seed", type=int, default=1988, help="PRNG seed for auto-generated test cases")
     p_ver.add_argument("--json", action="store_true", help="Output JSON")
     p_ver.set_defaults(func_handler=_cmd_verify)
+
+    p_bm = sub.add_parser("build-manifest", help="Auto-generate manifest.json from raw 1 MB DOSBox-X memory dumps + .EXE/.RTL")
+    p_bm.add_argument("--no-emu", action="store_true", default=argparse.SUPPRESS)
+    p_bm.add_argument("--exe", required=True, help="Path to original 16-bit DOS .EXE (may have packed root + raw overlays)")
+    p_bm.add_argument("--rtl", action="append", default=[], help="Optional shared .RTL/.OVL runtime library file (repeatable)")
+    p_bm.add_argument("--dump", action="append", required=True, help="Raw 1 MB memory dump spec: path.bin:cs=1000,ds=2000,ss=5000[,id=dump1]")
+    p_bm.add_argument("--overlay-seg", action="append", default=[], help="Candidate 16-bit runtime overlay segment hex (repeatable)")
+    p_bm.add_argument("--relocs", default=None, help="Optional per-overlay relocation index JSON")
+    p_bm.add_argument("--symbols", default=None, help="Optional struct/symbol map JSON")
+    p_bm.add_argument("--trace", default=None, help="Optional JSONL/JSON trace file to attach")
+    p_bm.add_argument("--out", required=True, help="Output directory for manifest.json and extracted .bin segments")
+    p_bm.add_argument("--json", action="store_true", help="Output JSON")
+    p_bm.set_defaults(func_handler=_cmd_build_manifest)
+
+    p_dbl = sub.add_parser("import-dosbox-log", help="Convert a DOSBox-X debugger trace/watch log into canonical JSONL trace format")
+    p_dbl.add_argument("--no-emu", action="store_true", default=argparse.SUPPRESS)
+    p_dbl.add_argument("log_file", help="Path to DOSBox-X debugger log")
+    p_dbl.add_argument("--out", required=True, help="Output .jsonl path")
+    p_dbl.add_argument("--dump-id", default=None, help="Optional dump_id tag for imported watch entries")
+    p_dbl.add_argument("--json", action="store_true", help="Output JSON")
+    p_dbl.set_defaults(func_handler=_cmd_import_dosbox_log)
 
     p_gh = sub.add_parser("export-ghidra", help="Export flattened overlay map, resolved thunks, and Ghidra import script")
     _add_common(p_gh)

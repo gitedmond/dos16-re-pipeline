@@ -170,10 +170,33 @@ def disassemble_region(program: FlattenedProgram, region: FlatRegion) -> list[Di
         for t in program.thunks:
             thunk_spans[t.resident_offset] = t.stub_size
 
+    # Known code resync boundaries (symbols, entry points, thunk targets) so inter-function NUL padding never desyncs decoding
+    resync_offsets: set[int] = set()
+    for faddr in program.symbols_by_flat_addr:
+        if region.contains_flat(faddr):
+            resync_offsets.add(faddr - region.flat_base)
+    if region.kind == "resident":
+        resync_offsets.add(program.image.entry_point.offset)
+    elif region.overlay_id is not None:
+        for ovl in program.image.overlays:
+            if ovl.overlay_id == region.overlay_id:
+                resync_offsets.update(ovl.entry_points)
+        for t in program.thunks:
+            if t.target_overlay_id == region.overlay_id:
+                resync_offsets.add(t.target_offset)
+
+    after_terminator = False
     while pos < n:
         if pos in thunk_spans:
             pos += thunk_spans[pos]
+            after_terminator = True
             continue
+
+        # Skip inter-function 0x00 padding after ret/retf/jmp or thunk tables so linear sweep stays aligned
+        if after_terminator and code[pos] == 0x00 and pos not in resync_offsets:
+            pos += 1
+            continue
+        after_terminator = False
 
         # Handle inline INT 3Fh <ovl_id:u8> <off:u16> overlay calls
         if pos + 5 <= n and code[pos] == 0xCD and code[pos + 1] == 0x3F:
@@ -213,6 +236,8 @@ def disassemble_region(program: FlattenedProgram, region: FlatRegion) -> list[Di
                 raw_bytes=dec.raw_bytes,
             )
         )
+        if dec.mnemonic in ("ret", "retf", "iret", "jmp", "ljmp"):
+            after_terminator = True
         pos += max(1, dec.size)
 
     return insns

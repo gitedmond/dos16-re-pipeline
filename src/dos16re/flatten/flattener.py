@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from dos16re.models import BinaryImage, FlatRegion, OverlayDescriptor, ThunkEntry
+from dos16re.ingest.rtlink import apply_overlay_relocations
+from dos16re.models import BinaryImage, DumpMapping, FlatRegion, OverlayDescriptor, ThunkEntry
 
 RESIDENT_FLAT_BASE = 0x0001_0000
 DATA_FLAT_BASE = 0x0002_0000
@@ -28,6 +29,23 @@ class FlattenedProgram:
     unresolved_thunks: list[ThunkEntry] = field(default_factory=list)
     symbols_by_flat_addr: dict[int, str] = field(default_factory=dict)
     flat_addr_by_symbol: dict[str, int] = field(default_factory=dict)
+    dump_mappings: list[DumpMapping] = field(default_factory=list)
+    overlay_relocations_applied: dict[int, int] = field(default_factory=dict)
+
+    def resolve_dump_pc(self, dump_id: str | None, seg: int, off: int) -> tuple[int | None, int | None]:
+        """Resolve `(dump_id, cs, ip)` into `(overlay_id, flat_addr)` using per-dump resident overlay maps."""
+        if seg == self.resident_region.runtime_segment and 0 <= off < self.resident_region.size:
+            return None, self.resident_region.flat_base + off
+        if dump_id:
+            for dm in self.dump_mappings:
+                if dm.dump_id == dump_id and seg in dm.resident_overlays:
+                    ovl_id = dm.resident_overlays[seg]
+                    return ovl_id, self.overlay_flat_addr(ovl_id, off)
+        # Fallback if only one dump or unique overlay uses this segment
+        matching = [r for r in self.overlay_regions.values() if r.runtime_segment == seg]
+        if len(matching) == 1 and 0 <= off < matching[0].size:
+            return matching[0].overlay_id, matching[0].flat_base + off
+        return None, None
 
     def region_for_flat_addr(self, addr: int) -> FlatRegion | None:
         for reg in self.all_regions:
@@ -103,12 +121,16 @@ class FlattenedProgram:
         return {
             "source_path": self.image.source_path,
             "source_kind": self.image.source_kind,
+            "target_kind": self.image.target_kind,
             "packer_detected": self.image.packer_detected,
+            "packer_status": self.image.packer_status,
             "unpacked": self.image.unpacked,
             "resident_region": self.resident_region.to_dict(),
             "data_region": self.data_region.to_dict(),
             "overlay_count": len(self.overlay_regions),
             "overlays": [r.to_dict() for r in self.overlay_regions.values()],
+            "overlay_relocations_applied": self.overlay_relocations_applied,
+            "dumps": [d.to_dict() for d in self.dump_mappings],
             "thunk_total": len(self.thunks),
             "thunk_resolved": resolved_count,
             "thunk_unresolved": len(self.unresolved_thunks),
@@ -141,17 +163,21 @@ def flatten_program(image: BinaryImage) -> FlattenedProgram:
     )
 
     overlay_regions: dict[int, FlatRegion] = {}
+    overlay_relocs_applied: dict[int, int] = {}
     sorted_overlays: list[OverlayDescriptor] = sorted(image.overlays, key=lambda o: o.overlay_id)
     for ovl in sorted_overlays:
         flat_base = OVERLAY_FLAT_BASE_START + ovl.overlay_id * OVERLAY_FLAT_STRIDE
+        # Apply per-overlay segment relocations at load/flatten time
+        relocated_code = apply_overlay_relocations(ovl.code, ovl.relocations, image.load_segment)
+        overlay_relocs_applied[ovl.overlay_id] = len(ovl.relocations)
         overlay_regions[ovl.overlay_id] = FlatRegion(
             region_id=f"ovl{ovl.overlay_id}",
             kind="overlay",
             overlay_id=ovl.overlay_id,
             flat_base=flat_base,
-            size=len(ovl.code),
+            size=len(relocated_code),
             runtime_segment=ovl.runtime_segment,
-            data=ovl.code,
+            data=relocated_code,
             pool_id=ovl.pool_id,
         )
 
@@ -210,4 +236,6 @@ def flatten_program(image: BinaryImage) -> FlattenedProgram:
         unresolved_thunks=unresolved,
         symbols_by_flat_addr=symbols_by_flat,
         flat_addr_by_symbol=flat_by_symbol,
+        dump_mappings=list(image.dumps),
+        overlay_relocations_applied=overlay_relocs_applied,
     )
