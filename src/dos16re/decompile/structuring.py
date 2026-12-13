@@ -1,0 +1,404 @@
+"""Control-flow graph (CFG) structuring into high-level if/else, while/do-while, and switch constructs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from dos16re.decompile.ir import (
+    BasicBlock,
+    BinOp,
+    CondJump,
+    Const,
+    Expr,
+    IRFunction,
+    Jump,
+    Stmt,
+    UnaryOp,
+)
+
+
+class StructNode:
+    """Base class for structured high-level control-flow AST nodes."""
+
+
+@dataclass
+class SeqNode(StructNode):
+    nodes: list[StructNode] = field(default_factory=list)
+
+
+@dataclass
+class StmtNode(StructNode):
+    stmt: Stmt
+
+
+@dataclass
+class IfNode(StructNode):
+    cond: Expr
+    then_body: StructNode
+    else_body: StructNode | None = None
+
+
+@dataclass
+class WhileNode(StructNode):
+    cond: Expr
+    body: StructNode
+
+
+@dataclass
+class DoWhileNode(StructNode):
+    body: StructNode
+    cond: Expr
+
+
+@dataclass
+class SwitchCase:
+    value: int
+    body: StructNode
+
+
+@dataclass
+class SwitchNode(StructNode):
+    expr: Expr
+    cases: list[SwitchCase]
+    default_body: StructNode | None = None
+
+
+@dataclass
+class LabelNode(StructNode):
+    addr: int
+
+
+@dataclass
+class GotoNode(StructNode):
+    target: int
+
+
+def negate_cond(expr: Expr) -> Expr:
+    """Return the logical negation of a comparison condition."""
+    inv = {
+        "==": "!=",
+        "!=": "==",
+        "<": ">=",
+        ">=": "<",
+        "<=": ">",
+        ">": "<=",
+        "u<": "u>=",
+        "u>=": "u<",
+        "u<=": "u>",
+        "u>": "u<=",
+    }
+    if isinstance(expr, BinOp) and expr.op in inv:
+        return BinOp(inv[expr.op], expr.left, expr.right, signed=expr.signed)
+    if isinstance(expr, UnaryOp) and expr.op == "!":
+        return expr.operand
+    return UnaryOp("!", expr)
+
+
+def structure_cfg(ir_func: IRFunction) -> StructNode:
+    """Structure an IRFunction CFG into high-level if/else, while, do-while, and switch nodes."""
+    if not ir_func.ordered_addrs:
+        return SeqNode([])
+
+    blocks = ir_func.blocks
+    order = ir_func.ordered_addrs
+    pos_map = {addr: idx for idx, addr in enumerate(order)}
+
+    # Identify back-edges (loop headers)
+    loop_headers: set[int] = set()
+    back_edges: dict[int, list[int]] = {}  # header -> [latch blocks]
+    for addr in order:
+        bb = blocks[addr]
+        for s in bb.succs:
+            if s in pos_map and pos_map[s] <= pos_map[addr]:
+                loop_headers.add(s)
+                back_edges.setdefault(s, []).append(addr)
+
+    visited: set[int] = set()
+
+    def _non_term_stmts(bb: BasicBlock) -> list[StructNode]:
+        return [
+            StmtNode(st)
+            for st in bb.stmts
+            if not isinstance(st, (CondJump, Jump))
+        ]
+
+    def _emit_region(start_addr: int, stop_at: set[int]) -> StructNode:
+        seq: list[StructNode] = []
+        cur: int | None = start_addr
+
+        while cur is not None and cur not in stop_at:
+            if cur in visited:
+                seq.append(GotoNode(cur))
+                break
+            if cur not in blocks:
+                break
+
+            bb = blocks[cur]
+
+            # 1. Check for `do { ... } while (cond)` self-loop or small backward-latch loop
+            if cur in loop_headers and _is_do_while_loop(cur, blocks, pos_map):
+                visited.add(cur)
+                cond_j = bb.stmts[-1] if bb.stmts and isinstance(bb.stmts[-1], CondJump) else None
+                if cond_j and cond_j.true_target == cur:
+                    body = SeqNode(_non_term_stmts(bb))
+                    seq.append(DoWhileNode(body=body, cond=cond_j.cond))
+                    cur = cond_j.false_target
+                    continue
+                # Multi-block do-while whose latch jumps back to `cur`
+                latch = back_edges[cur][0]
+                latch_bb = blocks[latch]
+                latch_cj = latch_bb.stmts[-1] if latch_bb.stmts and isinstance(latch_bb.stmts[-1], CondJump) else None
+                if latch_cj and latch_cj.true_target == cur:
+                    body_nodes: list[StructNode] = _non_term_stmts(bb)
+                    if bb.succs:
+                        nxt = bb.succs[0]
+                        if nxt != cur and nxt != latch_cj.false_target:
+                            body_nodes.append(_emit_region(nxt, stop_at | {cur, latch_cj.false_target}))
+                    seq.append(DoWhileNode(body=SeqNode(body_nodes), cond=latch_cj.cond))
+                    cur = latch_cj.false_target
+                    continue
+
+            # 2. Check for `while (cond) { ... }` header: CondJump exiting forward, latch jumping back to `cur`
+            if cur in loop_headers and bb.stmts and isinstance(bb.stmts[-1], CondJump):
+                cj = bb.stmts[-1]
+                # Determine which branch stays in the loop (reaches a latch) vs exits
+                latches = set(back_edges.get(cur, []))
+                t_in = _reaches_any(cj.true_target, latches, blocks, stop_at | {cur})
+                f_in = _reaches_any(cj.false_target, latches, blocks, stop_at | {cur})
+                if t_in != f_in:
+                    visited.add(cur)
+                    seq.extend(_non_term_stmts(bb))
+                    if t_in:
+                        loop_cond = cj.cond
+                        body_start = cj.true_target
+                        exit_addr = cj.false_target
+                    else:
+                        loop_cond = negate_cond(cj.cond)
+                        body_start = cj.false_target
+                        exit_addr = cj.true_target
+                    body_node = _emit_region(body_start, stop_at | {cur, exit_addr})
+                    seq.append(WhileNode(cond=loop_cond, body=body_node))
+                    cur = exit_addr
+                    continue
+
+            # 3. Check for multi-way switch cascade (`cmp x, c1; je L1; cmp x, c2; je L2; ...`)
+            sw_res = _try_structure_switch(cur, blocks, stop_at, visited, _emit_region)
+            if sw_res is not None:
+                sw_node, merge_addr = sw_res
+                seq.append(sw_node)
+                cur = merge_addr
+                continue
+
+            # 4. Normal block: emit statements
+            visited.add(cur)
+            seq.extend(_non_term_stmts(bb))
+
+            if bb.is_return or not bb.stmts:
+                if not bb.is_return and len(bb.succs) == 1:
+                    cur = bb.succs[0]
+                    continue
+                break
+
+            last = bb.stmts[-1]
+            if isinstance(last, Jump):
+                tgt = last.target
+                if tgt in stop_at:
+                    break
+                cur = tgt
+                continue
+
+            if isinstance(last, CondJump):
+                t_addr = last.true_target
+                f_addr = last.false_target
+
+                # Find immediate post-dominator / merge point between true & false branches
+                merge = _find_merge_point(t_addr, f_addr, blocks, pos_map, stop_at)
+
+                if merge == f_addr:
+                    # `if (cond) { then_body }` (fallthrough is merge)
+                    then_node = _emit_region(t_addr, stop_at | {f_addr})
+                    seq.append(IfNode(cond=last.cond, then_body=then_node, else_body=None))
+                    cur = f_addr
+                    continue
+                elif merge == t_addr:
+                    # `if (!cond) { body }` (true target is merge)
+                    then_node = _emit_region(f_addr, stop_at | {t_addr})
+                    seq.append(IfNode(cond=negate_cond(last.cond), then_body=then_node, else_body=None))
+                    cur = t_addr
+                    continue
+                elif merge is not None:
+                    # Full `if (cond) { then } else { else }` diamond
+                    then_node = _emit_region(t_addr, stop_at | {merge})
+                    else_node = _emit_region(f_addr, stop_at | {merge})
+                    seq.append(IfNode(cond=last.cond, then_body=then_node, else_body=else_node))
+                    cur = merge
+                    continue
+                else:
+                    # Both branches terminate (e.g. both return) -> emit if/else and stop
+                    then_node = _emit_region(t_addr, stop_at)
+                    else_node = _emit_region(f_addr, stop_at)
+                    seq.append(IfNode(cond=last.cond, then_body=then_node, else_body=else_node))
+                    break
+
+            # Fallthrough single successor
+            if len(bb.succs) == 1:
+                cur = bb.succs[0]
+            else:
+                break
+
+        return SeqNode(seq) if len(seq) != 1 else seq[0]
+
+    root = _emit_region(ir_func.entry_addr, set())
+
+    # Emit any unvisited reachable/orphan blocks with explicit labels so nothing is silently dropped
+    unvisited = [a for a in order if a not in visited]
+    if unvisited:
+        all_nodes: list[StructNode] = [root]
+        for ua in unvisited:
+            if ua not in visited:
+                all_nodes.append(LabelNode(ua))
+                all_nodes.append(_emit_region(ua, set()))
+        return SeqNode(all_nodes)
+
+    return root
+
+
+def _is_do_while_loop(header: int, blocks: dict[int, BasicBlock], pos_map: dict[int, int]) -> bool:
+    bb = blocks[header]
+    if bb.stmts and isinstance(bb.stmts[-1], CondJump) and bb.stmts[-1].true_target == header:
+        return True
+    # Header has no conditional exit of its own, and a later block conditionally jumps back to header
+    if not (bb.stmts and isinstance(bb.stmts[-1], CondJump)):
+        for addr, cand in blocks.items():
+            if pos_map.get(addr, -1) > pos_map.get(header, -1):
+                if cand.stmts and isinstance(cand.stmts[-1], CondJump) and cand.stmts[-1].true_target == header:
+                    return True
+    return False
+
+
+def _reaches_any(
+    start: int,
+    targets: set[int],
+    blocks: dict[int, BasicBlock],
+    blocked: set[int],
+) -> bool:
+    stack = [start]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if node in targets:
+            return True
+        if node in seen or node in blocked or node not in blocks:
+            continue
+        seen.add(node)
+        for s in blocks[node].succs:
+            stack.append(s)
+    return False
+
+
+def _find_merge_point(
+    a: int,
+    b: int,
+    blocks: dict[int, BasicBlock],
+    pos_map: dict[int, int],
+    stop_at: set[int],
+) -> int | None:
+    """Find the earliest common reachable block between two branch targets."""
+    if a == b:
+        return a
+
+    def _reachable(start: int) -> set[int]:
+        res: set[int] = set()
+        stack = [start]
+        while stack:
+            n = stack.pop()
+            if n in res or n not in blocks:
+                continue
+            res.add(n)
+            if n in stop_at:
+                continue
+            for s in blocks[n].succs:
+                if pos_map.get(s, -1) > pos_map.get(n, -1):
+                    stack.append(s)
+        return res
+
+    ra = _reachable(a)
+    rb = _reachable(b)
+    common = ra & rb
+    if not common:
+        return None
+    return min(common, key=lambda x: pos_map.get(x, 10**9))
+
+
+def _try_structure_switch(
+    start: int,
+    blocks: dict[int, BasicBlock],
+    stop_at: set[int],
+    visited: set[int],
+    emit_region_fn,
+) -> tuple[SwitchNode, int | None] | None:
+    """Detect a 3+ branch equality dispatch cascade on the same expression and lift it into a `switch`."""
+    chain: list[tuple[int, int, int]] = []  # (cmp_block_addr, case_val, case_target)
+    cur = start
+    switch_expr: Expr | None = None
+    default_block: int | None = None
+    chain_blocks: list[int] = []
+
+    while cur in blocks and cur not in visited and cur not in stop_at:
+        bb = blocks[cur]
+        non_term = [s for s in bb.stmts if not isinstance(s, (CondJump, Jump))]
+        # First block may have setup statements, subsequent cascade blocks must only test
+        if chain and non_term:
+            break
+        if not bb.stmts or not isinstance(bb.stmts[-1], CondJump):
+            break
+        cj = bb.stmts[-1]
+        if not (
+            isinstance(cj.cond, BinOp)
+            and cj.cond.op == "=="
+            and isinstance(cj.cond.right, Const)
+        ):
+            break
+        if switch_expr is None:
+            switch_expr = cj.cond.left
+        elif cj.cond.left != switch_expr:
+            break
+        chain.append((cur, cj.cond.right.value, cj.true_target))
+        chain_blocks.append(cur)
+        cur = cj.false_target
+        default_block = cur
+
+    if len(chain) < 3 or switch_expr is None:
+        return None
+
+    # Only lift to switch if first block has no preceding side-effect stmts
+    first_non_term = [s for s in blocks[start].stmts if not isinstance(s, (CondJump, Jump))]
+    if first_non_term:
+        return None
+
+    # Determine common merge target across cases (if they jump to a shared exit rather than returning)
+    case_targets = [t for _, _, t in chain]
+    all_targets = case_targets + ([default_block] if default_block is not None else [])
+    exit_candidates: set[int] = set()
+    for t in all_targets:
+        if t in blocks and blocks[t].succs:
+            for s in blocks[t].succs:
+                exit_candidates.add(s)
+    merge_addr = None
+    if len(exit_candidates) == 1:
+        merge_addr = next(iter(exit_candidates))
+
+    for cb in chain_blocks:
+        visited.add(cb)
+
+    cases: list[SwitchCase] = []
+    case_stop = stop_at | ({merge_addr} if merge_addr is not None else set())
+    for _, val, tgt in chain:
+        body = emit_region_fn(tgt, case_stop)
+        cases.append(SwitchCase(value=val, body=body))
+
+    def_body = None
+    if default_block is not None and default_block != merge_addr and default_block not in stop_at:
+        def_body = emit_region_fn(default_block, case_stop)
+
+    return SwitchNode(expr=switch_expr, cases=cases, default_body=def_body), merge_addr

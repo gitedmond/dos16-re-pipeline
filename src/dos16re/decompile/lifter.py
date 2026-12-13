@@ -1,0 +1,737 @@
+"""Lifts 16-bit x86 Capstone disassembly + MS Pascal ABI + dynamic trace facts into IR."""
+
+from __future__ import annotations
+
+import re
+import struct
+from typing import Any
+
+from dos16re.abi.runtime_sigs import RuntimeSignature, RuntimeSignatureMatcher
+from dos16re.decompile.ir import (
+    Assign,
+    BasicBlock,
+    BinOp,
+    CallExpr,
+    CallStmt,
+    CommentStmt,
+    CondJump,
+    Const,
+    Expr,
+    IRFunction,
+    Jump,
+    MemLoad,
+    MemStore,
+    RegPair,
+    ReturnStmt,
+    Stmt,
+    UnaryOp,
+    Var,
+)
+from dos16re.flatten.flattener import FlattenedProgram
+from dos16re.flatten.xrefs import DisasmInsn, XRefDatabase
+from dos16re.models import FunctionInfo
+
+_BP_RE = re.compile(r"(byte|word|dword)?\s*(?:ptr\s+)?(?:ss:)?\[bp\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)\]", re.IGNORECASE)
+_MEM_RE = re.compile(
+    r"(byte|word|dword)?\s*(?:ptr\s+)?(?:(ds|es|ss|cs):)?\[([^\]]+)\]",
+    re.IGNORECASE,
+)
+_SIZE_WORDS = {"byte": 1, "word": 2, "dword": 4}
+_REGS_16 = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "ds", "es", "ss", "cs"}
+_REGS_8 = {"al", "ah", "bl", "bh", "cl", "ch", "dl", "dh"}
+
+_JCC_COND_MAP: dict[str, tuple[str, bool]] = {
+    "je": ("==", True),
+    "jz": ("==", True),
+    "jne": ("!=", True),
+    "jnz": ("!=", True),
+    "jl": ("<", True),
+    "jnge": ("<", True),
+    "jle": ("<=", True),
+    "jng": ("<=", True),
+    "jg": (">", True),
+    "jnle": (">", True),
+    "jge": (">=", True),
+    "jnl": (">=", True),
+    "jb": ("u<", False),
+    "jc": ("u<", False),
+    "jnae": ("u<", False),
+    "jbe": ("u<=", False),
+    "jna": ("u<=", False),
+    "ja": ("u>", False),
+    "jnbe": ("u>", False),
+    "jae": ("u>=", False),
+    "jnc": ("u>=", False),
+    "jnb": ("u>=", False),
+    "js": ("<", True),
+    "jns": (">=", True),
+}
+
+
+def _try_int(s: str) -> int | None:
+    s = s.strip()
+    try:
+        return int(s, 16) if s.lower().startswith("0x") else int(s)
+    except ValueError:
+        return None
+
+
+def _split_ops(op_str: str) -> list[str]:
+    if not op_str.strip():
+        return []
+    return [p.strip() for p in op_str.split(",")]
+
+
+def _reg_size(r: str) -> int:
+    return 1 if r.lower() in _REGS_8 else 2
+
+
+def lift_function(
+    program: FlattenedProgram,
+    xref_db: XRefDatabase,
+    functions: dict[int, FunctionInfo],
+    func: FunctionInfo,
+    sig_matcher: RuntimeSignatureMatcher | None = None,
+) -> IRFunction:
+    """Lift a single analyzed 16-bit FunctionInfo into a BasicBlock CFG of IR statements."""
+    matcher = sig_matcher or RuntimeSignatureMatcher()
+    reg = program.region_for_flat_addr(func.flat_addr)
+    if reg is None:
+        raise ValueError(f"Function {func.name} at 0x{func.flat_addr:08X} has no flat region")
+
+    region_insns = xref_db.instructions_by_region.get(reg.region_id, [])
+    func_insns = [
+        ins for ins in region_insns if func.flat_addr <= ins.flat_addr < func.flat_addr + func.size
+    ]
+    if not func_insns:
+        return IRFunction(info=func, entry_addr=func.flat_addr)
+
+    # Index trace-enriched indirect accesses by pc_flat_addr
+    trace_by_pc: dict[int, dict[str, Any]] = {}
+    for ia in func.indirect_accesses:
+        pc_a = int(ia["pc_flat_addr"], 16)
+        trace_by_pc[pc_a] = ia
+
+    # Build BP offset -> parameter/local variable lookup
+    bp_param_map: dict[int, tuple[str, int, str]] = {}
+    for p in func.params:
+        bp_param_map[p.bp_offset] = (p.name, p.size, p.type_hint)
+    bp_local_map: dict[int, tuple[str, int, str]] = {}
+    for lv in func.locals:
+        bp_local_map[lv.bp_offset] = (lv.name, lv.size, lv.type_hint)
+
+    # Detect 4-byte REAL4 parameters if function calls PAS_R4_* or reads consecutive [bp+off] / [bp+off+2]
+    # Also identify block leaders
+    func_start = func_insns[0].flat_addr
+    func_end = func_insns[-1].flat_addr + func_insns[-1].size
+    leaders: set[int] = {func_start}
+
+    for idx, ins in enumerate(func_insns):
+        m = ins.mnemonic
+        if m == "jmp" or m in _JCC_COND_MAP or m == "loop":
+            tgt_off = _try_int(ins.op_str)
+            if tgt_off is not None:
+                tgt_flat = reg.flat_base + tgt_off
+                if func_start <= tgt_flat < func_end:
+                    leaders.add(tgt_flat)
+            if idx + 1 < len(func_insns):
+                leaders.add(func_insns[idx + 1].flat_addr)
+        elif m in ("ret", "retf", "iret"):
+            if idx + 1 < len(func_insns):
+                leaders.add(func_insns[idx + 1].flat_addr)
+
+    sorted_leaders = sorted(leaders)
+    leader_set = set(sorted_leaders)
+
+    # Partition instructions into basic blocks
+    raw_blocks: dict[int, list[DisasmInsn]] = {}
+    cur_leader = func_start
+    for ins in func_insns:
+        if ins.flat_addr in leader_set:
+            cur_leader = ins.flat_addr
+            raw_blocks.setdefault(cur_leader, [])
+        raw_blocks[cur_leader].append(ins)
+
+    ir_func = IRFunction(
+        info=func,
+        entry_addr=func_start,
+        ordered_addrs=[a for a in sorted_leaders if a in raw_blocks],
+        param_names=[(p.name, p.type_hint) for p in func.params],
+    )
+    for lv in func.locals:
+        ir_func.used_locals[lv.name] = lv.type_hint
+
+    # Helper to lift a single operand into an IR Expr
+    def _lift_operand(
+        op_text: str,
+        ins: DisasmInsn,
+        static_link_reg: str | None,
+    ) -> tuple[Expr, int]:
+        op_s = op_text.strip()
+        op_l = op_s.lower()
+
+        # Immediate literal
+        imm = _try_int(op_s)
+        if imm is not None:
+            return Const(imm, size=2), 2
+
+        # Direct register
+        if op_l in _REGS_16:
+            ir_func.used_regs.add(op_l)
+            return Var(op_l, size=2), 2
+        if op_l in _REGS_8:
+            ir_func.used_regs.add(op_l)
+            return Var(op_l, size=1, var_type="uint8_t"), 1
+
+        # BP-relative parameter or local variable
+        bp_m = _BP_RE.fullmatch(op_s)
+        if bp_m:
+            sz_kw = (bp_m.group(1) or "").lower()
+            sign = bp_m.group(2)
+            val = _try_int(bp_m.group(3)) or 0
+            bp_off = val if sign == "+" else -val
+            sz = _SIZE_WORDS.get(sz_kw, 2)
+            if bp_off in bp_param_map:
+                pname, psz, ptype = bp_param_map[bp_off]
+                return Var(pname, size=sz or psz, var_type=ptype), sz
+            if bp_off in bp_local_map:
+                lname, lsz, ltype = bp_local_map[bp_off]
+                ir_func.used_locals.setdefault(lname, ltype)
+                return Var(lname, size=sz or lsz, var_type=ltype), sz
+            # Unlisted bp slot (e.g. hi word of 4-byte param at [bp+off+2])
+            if bp_off > 0:
+                vname = f"arg_bp_{bp_off}"
+                return Var(vname, size=sz), sz
+            vname = f"local_bp_{abs(bp_off)}"
+            ir_func.used_locals.setdefault(vname, "int16_t")
+            return Var(vname, size=sz), sz
+
+        # General memory expression `[...]`
+        mem_m = _MEM_RE.fullmatch(op_s)
+        if mem_m:
+            sz_kw = (mem_m.group(1) or "").lower()
+            seg = (mem_m.group(2) or "ds").lower()
+            inner = mem_m.group(3).strip()
+            sz = _SIZE_WORDS.get(sz_kw, 2)
+
+            # Check nested-procedure parent frame access via static link register (`ss:[bx - disp]`)
+            if static_link_reg and seg == "ss":
+                sl_m = re.fullmatch(
+                    rf"{static_link_reg}\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)",
+                    inner,
+                    re.IGNORECASE,
+                )
+                if sl_m:
+                    sign = sl_m.group(1)
+                    disp = _try_int(sl_m.group(2)) or 0
+                    poff = disp if sign == "+" else -disp
+                    addr_expr = BinOp("+", Var("static_link", size=2), Const(poff, size=2))
+                    return MemLoad(seg="ss", addr=addr_expr, size=sz, annotation=f"parent_frame[{poff:+d}]"), sz
+
+            # Build address expression for `[base + index + disp]`
+            addr_expr = _parse_mem_inner(inner, ir_func)
+            ann = ""
+            if ins.flat_addr in trace_by_pc:
+                ia = trace_by_pc[ins.flat_addr]
+                ann = f"trace: {ia['label']} @ data+0x{ia['effective_offset']:04X}"
+            return MemLoad(seg=seg, addr=addr_expr, size=sz, annotation=ann), sz
+
+        return Var(op_l, size=2), 2
+
+    # Lift each basic block
+    for b_idx, b_addr in enumerate(ir_func.ordered_addrs):
+        b_insns = raw_blocks[b_addr]
+        bb = BasicBlock(start_addr=b_addr)
+        next_block_addr = (
+            ir_func.ordered_addrs[b_idx + 1] if b_idx + 1 < len(ir_func.ordered_addrs) else None
+        )
+
+        # Per-block local state for flags, pushed Pascal call args, and static-link register
+        last_cmp: tuple[Expr, Expr] | None = None
+        last_test: tuple[Expr, Expr] | None = None
+        arg_stack: list[tuple[Expr, int]] = []  # (expr, byte_size)
+        static_link_reg: str | None = None
+        i = 0
+
+        while i < len(b_insns):
+            ins = b_insns[i]
+            m = ins.mnemonic
+            ops = _split_ops(ins.op_str)
+
+            # Skip standard MS Pascal prologue (`push bp; mov bp, sp; sub sp, N`)
+            if (
+                b_addr == func_start
+                and i == 0
+                and m == "push"
+                and ops == ["bp"]
+                and len(b_insns) >= 2
+                and b_insns[1].mnemonic == "mov"
+                and b_insns[1].op_str.replace(" ", "").lower() == "bp,sp"
+            ):
+                i += 2
+                if i < len(b_insns) and b_insns[i].mnemonic == "sub" and b_insns[i].op_str.lower().startswith("sp,"):
+                    i += 1
+                continue
+
+            # Skip saved callee registers at prologue/epilogue (`push si/di` ... `pop di/si; mov sp, bp; pop bp`)
+            if m == "mov" and ins.op_str.replace(" ", "").lower() == "sp,bp":
+                i += 1
+                continue
+            if m == "pop" and ops and ops[0].lower() == "bp":
+                i += 1
+                continue
+
+            # Return instructions (`ret`, `retf`, `iret`)
+            if m in ("ret", "retf", "iret"):
+                bb.is_return = True
+                if func.return_type == "void":
+                    bb.stmts.append(ReturnStmt(None))
+                elif func.return_type in ("int32_t", "float"):
+                    ir_func.used_regs.update({"dx", "ax"})
+                    bb.stmts.append(ReturnStmt(RegPair(Var("dx", 2), Var("ax", 2))))
+                else:
+                    ir_func.used_regs.add("ax")
+                    bb.stmts.append(ReturnStmt(Var("ax", 2)))
+                i += 1
+                continue
+
+            # Push / Pop onto Pascal argument stack (ignore callee-save pushes if immediately matched later)
+            if m == "push" and len(ops) == 1:
+                expr, sz = _lift_operand(ops[0], ins, static_link_reg)
+                arg_stack.append((expr, sz))
+                i += 1
+                continue
+
+            if m == "pop" and len(ops) == 1:
+                dst = ops[0].lower()
+                if arg_stack:
+                    val_expr, _ = arg_stack.pop()
+                    if dst in _REGS_16:
+                        ir_func.used_regs.add(dst)
+                        bb.stmts.append(Assign(dst, val_expr, size=2))
+                i += 1
+                continue
+
+            # Calls (near, far, thunk-resolved, inline INT 3Fh)
+            if m in ("call", "lcall", "int3f_call"):
+                tgt = ins.resolved_target
+                callee_info = functions.get(tgt) if tgt is not None else None
+                callee_name = callee_info.name if callee_info else (
+                    f"sub_{tgt:08X}" if tgt is not None else f"indirect_call_{ins.offset:04X}"
+                )
+                sig: RuntimeSignature | None = (
+                    matcher.get(callee_info.runtime_helper)
+                    if callee_info and callee_info.runtime_helper
+                    else None
+                )
+                via_thunk = (
+                    m == "int3f_call"
+                    or any(
+                        x.from_addr == ins.flat_addr and x.kind == "thunk_call"
+                        for x in xref_db.xrefs_from(ins.flat_addr)
+                    )
+                )
+
+                # Pop Pascal arguments pushed left-to-right on arg_stack
+                call_args = _pop_pascal_call_args(arg_stack, callee_info, sig)
+                ret_type = sig.return_type if sig else (callee_info.return_type if callee_info else "int16_t")
+                sem_op = sig.semantic_op if sig else None
+
+                call_expr = CallExpr(
+                    target_name=callee_name,
+                    target_flat_addr=tgt,
+                    args=tuple(call_args),
+                    return_type=ret_type,
+                    semantic_op=sem_op,
+                    via_thunk=via_thunk,
+                )
+
+                # Fold recognized MS Pascal runtime calls or assign call result to AX / DX:AX
+                if ret_type == "void":
+                    bb.stmts.append(CallStmt(call_expr))
+                elif ret_type in ("float", "int32_t"):
+                    ir_func.used_regs.update({"dx", "ax"})
+                    bb.stmts.append(Assign("dx_ax", call_expr, size=4))
+                    bb.stmts.append(Assign("ax", BinOp("&", Var("dx_ax", 4), Const(0xFFFF, 2)), size=2))
+                    bb.stmts.append(Assign("dx", BinOp(">>", Var("dx_ax", 4), Const(16, 2), signed=False), size=2))
+                else:
+                    ir_func.used_regs.add("ax")
+                    bb.stmts.append(Assign("ax", call_expr, size=2))
+                i += 1
+                continue
+
+            # Software interrupt (e.g. INT 21h, INT 10h, INT 34h, INT 35h)
+            if m == "int" and len(ops) == 1:
+                int_n = _try_int(ops[0]) or 0
+                if int_n == 0x34:
+                    bb.stmts.append(
+                        CallStmt(
+                            CallExpr(
+                                target_name="ms_pascal_fpu_r4",
+                                target_flat_addr=None,
+                                args=(Var("al", 1),),
+                                return_type="float",
+                                semantic_op="int34_r4",
+                            ),
+                            comment="MS Pascal 4-byte REAL emulator interrupt (INT 34h)",
+                        )
+                    )
+                elif int_n == 0x35:
+                    bb.stmts.append(
+                        CallStmt(
+                            CallExpr(
+                                target_name="ms_pascal_fpu_r8",
+                                target_flat_addr=None,
+                                args=(Var("al", 1), Var("si", 2), Var("di", 2), Var("bx", 2)),
+                                return_type="double",
+                                semantic_op="int35_r8",
+                            ),
+                            comment="MS Pascal 8-byte REAL8 emulator interrupt (INT 35h)",
+                        )
+                    )
+                else:
+                    bb.stmts.append(
+                        CallStmt(
+                            CallExpr(
+                                target_name=f"dos_int_{int_n:02X}h",
+                                target_flat_addr=None,
+                                args=(Var("ax", 2), Var("dx", 2)),
+                                return_type="void",
+                                semantic_op=f"int_{int_n:02x}",
+                            )
+                        )
+                    )
+                i += 1
+                continue
+
+            # Unconditional JMP
+            if m == "jmp":
+                tgt_off = _try_int(ops[0]) if ops else None
+                if tgt_off is not None:
+                    tgt_flat = reg.flat_base + tgt_off
+                    if tgt_flat in raw_blocks:
+                        bb.stmts.append(Jump(tgt_flat))
+                        bb.succs.append(tgt_flat)
+                i += 1
+                continue
+
+            # Conditional Jump (`Jcc`)
+            if m in _JCC_COND_MAP:
+                op_sym, is_signed = _JCC_COND_MAP[m]
+                tgt_off = _try_int(ops[0]) if ops else None
+                tgt_flat = (reg.flat_base + tgt_off) if tgt_off is not None else None
+                fallthrough = next_block_addr
+
+                if m in ("js", "jns") and last_cmp is not None:
+                    cond_expr: Expr = BinOp(op_sym, BinOp("-", last_cmp[0], last_cmp[1]), Const(0), signed=True)
+                elif last_cmp is not None:
+                    cond_expr = BinOp(op_sym, last_cmp[0], last_cmp[1], signed=is_signed)
+                elif last_test is not None:
+                    cond_expr = BinOp(op_sym, BinOp("&", last_test[0], last_test[1]), Const(0), signed=is_signed)
+                else:
+                    cond_expr = BinOp(op_sym, Var("ax", 2), Const(0), signed=is_signed)
+
+                if tgt_flat is not None and tgt_flat in raw_blocks and fallthrough is not None:
+                    bb.stmts.append(CondJump(cond_expr, tgt_flat, fallthrough))
+                    bb.succs.extend([tgt_flat, fallthrough])
+                i += 1
+                continue
+
+            # LOOP rel8 (`cx = cx - 1; if (cx != 0) goto target`)
+            if m == "loop":
+                ir_func.used_regs.add("cx")
+                bb.stmts.append(Assign("cx", BinOp("-", Var("cx", 2), Const(1, 2)), size=2))
+                tgt_off = _try_int(ops[0]) if ops else None
+                tgt_flat = (reg.flat_base + tgt_off) if tgt_off is not None else None
+                if tgt_flat is not None and tgt_flat in raw_blocks and next_block_addr is not None:
+                    bb.stmts.append(
+                        CondJump(BinOp("!=", Var("cx", 2), Const(0, 2)), tgt_flat, next_block_addr)
+                    )
+                    bb.succs.extend([tgt_flat, next_block_addr])
+                i += 1
+                continue
+
+            # CMP / TEST (set flags for upcoming Jcc)
+            if m == "cmp" and len(ops) == 2:
+                lhs, _ = _lift_operand(ops[0], ins, static_link_reg)
+                rhs, _ = _lift_operand(ops[1], ins, static_link_reg)
+                last_cmp = (lhs, rhs)
+                last_test = None
+                i += 1
+                continue
+
+            if m == "test" and len(ops) == 2:
+                lhs, _ = _lift_operand(ops[0], ins, static_link_reg)
+                rhs, _ = _lift_operand(ops[1], ins, static_link_reg)
+                last_test = (lhs, rhs)
+                last_cmp = None
+                i += 1
+                continue
+
+            # MOV / LEA
+            if m == "mov" and len(ops) == 2:
+                dst_s, src_s = ops[0], ops[1]
+                src_expr, src_sz = _lift_operand(src_s, ins, static_link_reg)
+                # Track static link register load (`mov bx, [bp+4]` / `[bp+6]` / `[bp-2]`)
+                if (
+                    func.is_nested
+                    and isinstance(src_expr, Var)
+                    and src_expr.name == "static_link"
+                    and dst_s.lower() in ("bx", "si", "di")
+                ):
+                    static_link_reg = dst_s.lower()
+                _emit_store_or_assign(bb, dst_s, src_expr, src_sz, ins, static_link_reg, _lift_operand, ir_func)
+                i += 1
+                continue
+
+            if m == "lea" and len(ops) == 2:
+                dst_s, src_s = ops[0], ops[1]
+                src_expr, _ = _lift_operand(src_s, ins, static_link_reg)
+                addr_expr = src_expr.addr if isinstance(src_expr, MemLoad) else src_expr
+                _emit_store_or_assign(bb, dst_s, addr_expr, 2, ins, static_link_reg, _lift_operand, ir_func)
+                i += 1
+                continue
+
+            # Arithmetic / Bitwise binary ops
+            bin_map = {
+                "add": "+",
+                "sub": "-",
+                "and": "&",
+                "or": "|",
+                "xor": "^",
+                "shl": "<<",
+                "sal": "<<",
+                "shr": ">>",
+                "sar": ">>",
+            }
+            if m in bin_map and len(ops) == 2:
+                dst_s, src_s = ops[0], ops[1]
+                lhs, lsz = _lift_operand(dst_s, ins, static_link_reg)
+                rhs, _ = _lift_operand(src_s, ins, static_link_reg)
+                if m == "xor" and dst_s.lower() == src_s.lower():
+                    res_expr: Expr = Const(0, size=lsz)
+                else:
+                    signed = m != "shr"
+                    res_expr = BinOp(bin_map[m], lhs, rhs, signed=signed)
+                _emit_store_or_assign(bb, dst_s, res_expr, lsz, ins, static_link_reg, _lift_operand, ir_func)
+                last_cmp = (lhs, Const(0, size=lsz)) if m in ("or", "and", "sub", "add", "xor") else None
+                # If `or ax, ax` etc., record result comparison against 0
+                if m in ("or", "and", "sub", "add", "xor"):
+                    new_lhs, _ = _lift_operand(dst_s, ins, static_link_reg)
+                    last_cmp = (new_lhs, Const(0, size=lsz))
+                i += 1
+                continue
+
+            # INC / DEC / NEG / NOT
+            if m in ("inc", "dec", "neg", "not") and len(ops) == 1:
+                lhs, lsz = _lift_operand(ops[0], ins, static_link_reg)
+                if m == "inc":
+                    res_expr = BinOp("+", lhs, Const(1, size=lsz))
+                elif m == "dec":
+                    res_expr = BinOp("-", lhs, Const(1, size=lsz))
+                elif m == "neg":
+                    res_expr = UnaryOp("-", lhs)
+                else:
+                    res_expr = UnaryOp("~", lhs)
+                _emit_store_or_assign(bb, ops[0], res_expr, lsz, ins, static_link_reg, _lift_operand, ir_func)
+                new_lhs, _ = _lift_operand(ops[0], ins, static_link_reg)
+                last_cmp = (new_lhs, Const(0, size=lsz))
+                i += 1
+                continue
+
+            # CWD / CBW
+            if m == "cwd":
+                ir_func.used_regs.update({"ax", "dx"})
+                bb.stmts.append(Assign("dx", BinOp(">>", Var("ax", 2), Const(15, 2), signed=True), size=2))
+                i += 1
+                continue
+
+            if m == "cbw":
+                ir_func.used_regs.update({"ax", "al"})
+                bb.stmts.append(Assign("ax", UnaryOp("sext16", Var("al", 1, "uint8_t")), size=2))
+                i += 1
+                continue
+
+            # IMUL / MUL / IDIV / DIV
+            if m in ("imul", "mul"):
+                ir_func.used_regs.update({"ax", "dx"})
+                if len(ops) == 1:
+                    rhs, _ = _lift_operand(ops[0], ins, static_link_reg)
+                    prod = BinOp("*", Var("ax", 2), rhs, signed=(m == "imul"))
+                    bb.stmts.append(Assign("ax", prod, size=2))
+                elif len(ops) == 2:
+                    lhs, lsz = _lift_operand(ops[0], ins, static_link_reg)
+                    rhs, _ = _lift_operand(ops[1], ins, static_link_reg)
+                    _emit_store_or_assign(
+                        bb, ops[0], BinOp("*", lhs, rhs, signed=(m == "imul")), lsz, ins, static_link_reg, _lift_operand, ir_func
+                    )
+                elif len(ops) == 3:
+                    lhs, _ = _lift_operand(ops[1], ins, static_link_reg)
+                    rhs, _ = _lift_operand(ops[2], ins, static_link_reg)
+                    _emit_store_or_assign(
+                        bb, ops[0], BinOp("*", lhs, rhs, signed=(m == "imul")), 2, ins, static_link_reg, _lift_operand, ir_func
+                    )
+                i += 1
+                continue
+
+            if m in ("idiv", "div") and len(ops) == 1:
+                ir_func.used_regs.update({"ax", "dx"})
+                rhs, _ = _lift_operand(ops[0], ins, static_link_reg)
+                signed = m == "idiv"
+                bb.stmts.append(Assign("_div_tmp", Var("ax", 2), size=2))
+                bb.stmts.append(Assign("ax", BinOp("/", Var("_div_tmp", 2), rhs, signed=signed), size=2))
+                bb.stmts.append(Assign("dx", BinOp("%", Var("_div_tmp", 2), rhs, signed=signed), size=2))
+                i += 1
+                continue
+
+            # XCHG
+            if m == "xchg" and len(ops) == 2:
+                a_expr, asz = _lift_operand(ops[0], ins, static_link_reg)
+                b_expr, bsz = _lift_operand(ops[1], ins, static_link_reg)
+                bb.stmts.append(Assign("_xchg_tmp", a_expr, size=asz))
+                _emit_store_or_assign(bb, ops[0], b_expr, bsz, ins, static_link_reg, _lift_operand, ir_func)
+                _emit_store_or_assign(bb, ops[1], Var("_xchg_tmp", asz), asz, ins, static_link_reg, _lift_operand, ir_func)
+                i += 1
+                continue
+
+            # NOP / CLD / STD / unrecognized
+            if m in ("nop", "cld", "std"):
+                i += 1
+                continue
+
+            bb.stmts.append(CommentStmt(f"asm @ 0x{ins.offset:04X}: {ins.mnemonic} {ins.op_str}".strip()))
+            i += 1
+
+        # Implicit fallthrough edge if block didn't end with jump/return
+        if not bb.is_return and not bb.succs and next_block_addr is not None:
+            bb.succs.append(next_block_addr)
+
+        ir_func.blocks[b_addr] = bb
+
+    # Populate predecessor lists
+    for b_addr, bb in ir_func.blocks.items():
+        for s in bb.succs:
+            if s in ir_func.blocks and b_addr not in ir_func.blocks[s].preds:
+                ir_func.blocks[s].preds.append(b_addr)
+
+    return ir_func
+
+
+def _parse_mem_inner(inner: str, ir_func: IRFunction) -> Expr:
+    """Parse an x86 memory addressing inner expression like `di + 0x20` or `bx + si - 4`."""
+    tokens = re.findall(r"[+-]|0x[0-9a-fA-F]+|[a-zA-Z0-9_]+", inner)
+    expr: Expr | None = None
+    sign = "+"
+    for tok in tokens:
+        if tok in ("+", "-"):
+            sign = tok
+            continue
+        imm = _try_int(tok)
+        term: Expr
+        if imm is not None:
+            term = Const(imm, size=2)
+        else:
+            r = tok.lower()
+            ir_func.used_regs.add(r)
+            term = Var(r, size=2)
+        if expr is None:
+            expr = UnaryOp("-", term) if sign == "-" else term
+        else:
+            expr = BinOp(sign, expr, term)
+        sign = "+"
+    return expr or Const(0, size=2)
+
+
+def _emit_store_or_assign(
+    bb: BasicBlock,
+    dst_text: str,
+    val_expr: Expr,
+    size: int,
+    ins: DisasmInsn,
+    static_link_reg: str | None,
+    lift_op_fn: Any,
+    ir_func: IRFunction,
+) -> None:
+    dst_expr, dsz = lift_op_fn(dst_text, ins, static_link_reg)
+    eff_sz = dsz if dsz else size
+    if isinstance(dst_expr, Var):
+        bb.stmts.append(Assign(dst_expr.name, val_expr, size=eff_sz))
+    elif isinstance(dst_expr, MemLoad):
+        bb.stmts.append(
+            MemStore(
+                seg=dst_expr.seg,
+                addr=dst_expr.addr,
+                value=val_expr,
+                size=eff_sz,
+                annotation=dst_expr.annotation,
+            )
+        )
+    else:
+        bb.stmts.append(Assign(dst_text.strip().lower(), val_expr, size=eff_sz))
+
+
+def _pop_pascal_call_args(
+    arg_stack: list[tuple[Expr, int]],
+    callee_info: FunctionInfo | None,
+    sig: RuntimeSignature | None,
+) -> list[Expr]:
+    """Pop arguments from the simulated 16-bit push stack in Pascal left-to-right order."""
+    if sig is not None and sig.arity > 0:
+        needed_bytes = 0
+        for pt in sig.param_types:
+            if pt in ("float", "int32_t", "uint32_t"):
+                needed_bytes += 4
+            elif pt == "double":
+                needed_bytes += 8
+            else:
+                needed_bytes += 2
+        popped = _pop_n_bytes(arg_stack, needed_bytes)
+        # Reconstruct 32-bit float/int pairs pushed hi-then-lo
+        if any(pt in ("float", "int32_t", "uint32_t") for pt in sig.param_types):
+            return _group_typed_args(popped, sig.param_types)
+        return [e for e, _ in popped]
+
+    if callee_info is not None and callee_info.stack_cleanup_bytes > 0:
+        popped = _pop_n_bytes(arg_stack, callee_info.stack_cleanup_bytes)
+        return [e for e, _ in popped]
+
+    if callee_info is not None and callee_info.params:
+        needed_bytes = sum(p.size for p in callee_info.params)
+        popped = _pop_n_bytes(arg_stack, needed_bytes)
+        return [e for e, _ in popped]
+
+    return []
+
+
+def _pop_n_bytes(arg_stack: list[tuple[Expr, int]], n_bytes: int) -> list[tuple[Expr, int]]:
+    items: list[tuple[Expr, int]] = []
+    acc = 0
+    while arg_stack and acc < n_bytes:
+        item = arg_stack.pop()
+        items.append(item)
+        acc += item[1]
+    items.reverse()  # Restore Pascal left-to-right push order
+    return items
+
+
+def _group_typed_args(
+    popped: list[tuple[Expr, int]],
+    param_types: list[str],
+) -> list[Expr]:
+    result: list[Expr] = []
+    idx = 0
+    for pt in param_types:
+        if pt in ("float", "int32_t", "uint32_t") and idx + 1 < len(popped):
+            hi, _ = popped[idx]
+            lo, _ = popped[idx + 1]
+            idx += 2
+            if isinstance(hi, Const) and isinstance(lo, Const) and pt == "float":
+                raw32 = ((hi.value & 0xFFFF) << 16) | (lo.value & 0xFFFF)
+                fval = struct.unpack("<f", struct.pack("<I", raw32))[0]
+                result.append(Const(raw32, size=4, is_float=True, float_val=fval))
+            else:
+                result.append(RegPair(hi, lo))
+        elif idx < len(popped):
+            result.append(popped[idx][0])
+            idx += 1
+    return result
