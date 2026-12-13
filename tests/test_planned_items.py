@@ -190,3 +190,94 @@ def test_item1_cs_and_ds_jumptable_switch_recovery(no_emu: bool) -> None:
         assert jt2["case_count"] == 3
     finally:
         set_no_emu(False)
+
+
+def test_item2_unreferenced_overlay_segment_inference() -> None:
+    from dos16re.ingest.rtlink import infer_unreferenced_overlay_segments
+    from dos16re.models import DumpMapping, OverlayDescriptor, ThunkEntry
+
+    # 1. Sibling overlay in same .RTL was matched at 0x4A00 in dump1; unreferenced ovl2 was never in any dump
+    ovl1 = OverlayDescriptor(
+        overlay_id=1,
+        name="ovl1_known",
+        pool_id=0,
+        runtime_segment=0x4A00,
+        file_offset=0x100,
+        size=32,
+        code=b"\x55\x89\xE5\x5D\xCB" + b"\x90" * 27,
+        source_file="shared.rtl",
+        metadata={"discovery_method": "thunk"},
+    )
+    ovl2 = OverlayDescriptor(
+        overlay_id=2,
+        name="ovl2_unreferenced",
+        pool_id=0,
+        runtime_segment=0x6000,  # placeholder before inference
+        file_offset=0x200,
+        size=32,
+        code=b"\x55\x89\xE5\x5D\xCB" + b"\x90" * 27,
+        source_file="shared.rtl",
+        metadata={"discovery_method": "raw_scan", "unreferenced_by_thunk_table": True},
+    )
+    dm = DumpMapping(
+        dump_id="dump1",
+        dump_path="dump1.bin",
+        cs=0x1000,
+        ds=0x2000,
+        ss=0x3000,
+        overlay_residency_report={
+            1: {"matched": True, "segment": "0x4A00", "score": 0.99},
+            2: {"matched": False, "segment": None, "score": 0.12},
+        },
+    )
+    reports = infer_unreferenced_overlay_segments([ovl1, ovl2], dump_mappings=[dm])
+    assert 2 in reports
+    assert ovl2.runtime_segment == 0x4A00
+    assert ovl2.metadata["segment_inferred"] is True
+    assert ovl2.metadata["segment_inference_method"] == "same_source_dump_arena"
+    assert ovl2.metadata["segment_inference_confidence"] >= 0.8
+
+    # 2. Zero-dump mode: infer from thunk pool target segment
+    ovl3 = OverlayDescriptor(
+        overlay_id=3,
+        name="ovl3_zero_dump",
+        pool_id=0,
+        runtime_segment=0x6000,
+        file_offset=0x400,
+        size=16,
+        code=b"\x55\x89\xE5\x5D\xCB" + b"\x90" * 11,
+        source_file="app.exe",
+        metadata={"discovery_method": "raw_scan", "unreferenced_by_thunk_table": True},
+    )
+    thunks = [
+        ThunkEntry(
+            thunk_id=0,
+            resident_segment=0x1000,
+            resident_offset=0x0100,
+            stub_size=9,
+            pattern_name="rtlink_e8_ea_idx8",
+            target_overlay_id=1,
+            target_offset=0x0000,
+            target_seg=0x5200,
+        )
+    ]
+    reports2 = infer_unreferenced_overlay_segments([ovl3], thunks=thunks)
+    assert ovl3.runtime_segment == 0x5200
+    assert reports2[3]["method"] == "thunk_pool_segment"
+
+    # 3. No dumps and no thunks: infer post-resident arena segment
+    ovl4 = OverlayDescriptor(
+        overlay_id=4,
+        name="ovl4_fallback",
+        pool_id=0,
+        runtime_segment=0x6000,
+        file_offset=0x800,
+        size=16,
+        code=b"\x55\x89\xE5\x5D\xCB" + b"\x90" * 11,
+        source_file="solo.exe",
+        metadata={"discovery_method": "raw_scan", "unreferenced_by_thunk_table": True},
+    )
+    reports3 = infer_unreferenced_overlay_segments([ovl4], known_reserved_end_seg=0x3420)
+    assert ovl4.runtime_segment == 0x3500
+    assert reports3[4]["method"] == "post_resident_arena"
+

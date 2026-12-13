@@ -12,6 +12,7 @@ from dos16re.ingest.rtlink import (
     discover_unreferenced_overlays,
     extract_solved_overlays,
     identify_dump_residents,
+    infer_unreferenced_overlay_segments,
     parse_overlay_reloc_table,
     scan_linear_for_thunk_tables,
     scan_thunk_table,
@@ -281,6 +282,20 @@ def build_manifest_from_dumps(
             scan_full_dump=True,
         )
         dump_mappings.append(dm)
+
+    # Automatically infer runtime segments for unreferenced overlays never matched in any dump or thunk
+    reserved_end_seg = max(
+        primary.cs + ((len(resident_bytes) + 15) >> 4),
+        primary.ds + ((len(data_bytes) + 15) >> 4),
+        primary.ss + 0x100,
+    )
+    infer_unreferenced_overlay_segments(
+        overlays,
+        thunks=thunks,
+        dump_mappings=dump_mappings,
+        candidate_segments=seeded_segs,
+        known_reserved_end_seg=reserved_end_seg,
+    )
 
     # Write extracted resident, data, and overlay binaries into `out_dir`
     (out / "resident.bin").write_bytes(resident_bytes)
@@ -561,6 +576,18 @@ def map_overlays(
         )
         dump_mappings.append(dm)
 
+    reserved_end = None
+    if loaded_dumps:
+        p0, _db0 = loaded_dumps[0]
+        reserved_end = max(p0.cs + 0x400, p0.ds + 0x400, p0.ss + 0x100)
+    infer_unreferenced_overlay_segments(
+        overlays,
+        thunks=thunks,
+        dump_mappings=dump_mappings,
+        candidate_segments=seeded_segs,
+        known_reserved_end_seg=reserved_end,
+    )
+
     # Build unified per-overlay table
     rows: list[dict[str, Any]] = []
     for ovl in overlays:
@@ -591,6 +618,9 @@ def map_overlays(
                 "source_file": ovl.source_file,
                 "file_offset": f"0x{ovl.file_offset:X}",
                 "size": ovl.size,
+                "runtime_segment": f"0x{ovl.runtime_segment:04X}",
+                "segment_inferred": bool(ovl.metadata.get("segment_inferred", False)),
+                "segment_inference_method": ovl.metadata.get("segment_inference_method"),
                 "entry_point_count": len(ovl.entry_points),
                 "relocation_count": len(ovl.relocations),
                 "resident_segments": res_segs,

@@ -985,6 +985,129 @@ def discover_unreferenced_overlays(
     return discovered
 
 
+def infer_unreferenced_overlay_segments(
+    overlays: list[OverlayDescriptor],
+    *,
+    thunks: list[ThunkEntry] | None = None,
+    dump_mappings: list[DumpMapping] | None = None,
+    candidate_segments: list[int] | None = None,
+    known_reserved_end_seg: int | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Automatically infer runtime segments for unreferenced overlays never seen in any dump
+    and never called via a constant far call or thunk.
+
+    Ranks candidate overlay arena segments using:
+      1. Modal dump-confirmed resident segment of sibling overlays from the same source file.
+      2. Modal dump-confirmed resident segment across all known overlays.
+      3. Modal thunk target segment (useful in zero-dump mode).
+      4. Explicitly seeded candidate overlay segments.
+      5. Paragraph-aligned arena immediately above the resident CS/DS/SS footprint.
+
+    Updates `ovl.runtime_segment` and records rationale in `ovl.metadata` for every
+    inferred overlay, returning `{overlay_id: inference_report}`.
+    """
+    from collections import Counter
+
+    thunks = thunks or []
+    dump_mappings = dump_mappings or []
+
+    # Collect dump-confirmed resident segments globally and per source file
+    ovl_by_id = {o.overlay_id: o for o in overlays}
+    confirmed_ovl_ids: set[int] = set()
+    global_dump_segs: Counter[int] = Counter()
+    source_dump_segs: dict[str, Counter[int]] = {}
+
+    for dm in dump_mappings:
+        for oid, info in dm.overlay_residency_report.items():
+            if info.get("matched") and info.get("segment"):
+                seg_val = int(str(info["segment"]), 16)
+                confirmed_ovl_ids.add(oid)
+                global_dump_segs[seg_val] += 1
+                ovl = ovl_by_id.get(oid)
+                if ovl and ovl.source_file:
+                    source_dump_segs.setdefault(ovl.source_file, Counter())[seg_val] += 1
+
+    # Also collect segments from thunk targets and known (non-raw-scan) overlays
+    thunk_segs: Counter[int] = Counter()
+    for t in thunks:
+        if t.target_seg is not None and t.target_seg > 0:
+            thunk_segs[t.target_seg] += 1
+
+    known_src_segs: dict[str, Counter[int]] = {}
+    for o in overlays:
+        method = str(o.metadata.get("discovery_method", "thunk"))
+        if method != "raw_scan" and o.runtime_segment > 0:
+            if o.source_file:
+                known_src_segs.setdefault(o.source_file, Counter())[o.runtime_segment] += 1
+
+    reports: dict[int, dict[str, Any]] = {}
+
+    for ovl in overlays:
+        method = str(ovl.metadata.get("discovery_method", "thunk"))
+        if method != "raw_scan":
+            continue
+        if ovl.overlay_id in confirmed_ovl_ids:
+            continue  # Already pinned by a live dump match
+
+        candidates: list[tuple[float, int, str]] = []
+        seen_segs: set[int] = set()
+
+        def _add_cand(score: float, seg: int, reason: str) -> None:
+            if seg <= 0 or seg > 0xFFFF or seg in seen_segs:
+                return
+            seen_segs.add(seg)
+            candidates.append((score, seg, reason))
+
+        # 1. Same-source dump-confirmed arena segment
+        if ovl.source_file and source_dump_segs.get(ovl.source_file):
+            for seg, _cnt in source_dump_segs[ovl.source_file].most_common(3):
+                _add_cand(0.82, seg, "same_source_dump_arena")
+
+        # 2. Global dump-confirmed overlay arena segment
+        for seg, _cnt in global_dump_segs.most_common(3):
+            _add_cand(0.76, seg, "global_dump_overlay_arena")
+
+        # 3. Same-source thunk/RTLO sibling segment
+        if ovl.source_file and known_src_segs.get(ovl.source_file):
+            for seg, _cnt in known_src_segs[ovl.source_file].most_common(3):
+                _add_cand(0.72, seg, "same_source_sibling_arena")
+
+        # 4. Thunk pool target segment (works even with 0 dumps)
+        for seg, _cnt in thunk_segs.most_common(3):
+            _add_cand(0.68, seg, "thunk_pool_segment")
+
+        # 5. Explicitly seeded candidate overlay segments
+        for seg in candidate_segments or []:
+            _add_cand(0.64, seg, "seeded_candidate_segment")
+
+        # 6. Post-resident memory arena fallback
+        if known_reserved_end_seg is not None and 0 < known_reserved_end_seg <= 0xF000:
+            aligned = ((known_reserved_end_seg + 0xFF) // 0x100) * 0x100
+            _add_cand(0.50, aligned, "post_resident_arena")
+
+        if not candidates:
+            continue
+
+        candidates.sort(key=lambda x: (-x[0], x[1]))
+        best_score, best_seg, best_reason = candidates[0]
+        ovl.runtime_segment = best_seg
+        ovl.metadata["segment_inferred"] = True
+        ovl.metadata["segment_inference_method"] = best_reason
+        ovl.metadata["segment_inference_confidence"] = round(best_score, 4)
+        ovl.metadata["segment_inference_candidates"] = [
+            {"segment": f"0x{s:04X}", "score": round(sc, 4), "reason": r}
+            for sc, s, r in candidates[:5]
+        ]
+        reports[ovl.overlay_id] = {
+            "inferred_segment": f"0x{best_seg:04X}",
+            "method": best_reason,
+            "confidence": round(best_score, 4),
+            "candidates": ovl.metadata["segment_inference_candidates"],
+        }
+
+    return reports
+
+
 # ---------------------------------------------------------------------------
 # Phase 1.4: Per-Overlay Relocation Fixups
 # ---------------------------------------------------------------------------
