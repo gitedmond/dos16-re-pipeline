@@ -30,11 +30,14 @@ from dos16re.ingest.mz import (
 )
 from dos16re.ingest.rtlink import (
     CustomThunkPattern,
+    ThunkTableCandidate,
     build_rtlink_e8_ea_thunk,
+    discover_unreferenced_overlays,
     extract_solved_overlays,
     identify_dump_residents,
     load_custom_thunk_patterns,
     parse_rtlink_overlay_container,
+    scan_linear_for_thunk_tables,
     scan_rtlink_e8_ea_thunks,
     scan_thunk_table,
     solve_overlay_file_offsets,
@@ -142,6 +145,20 @@ def load_target(
             patterns=patterns,
             thunk_region_bounds=thunk_bounds,
         )
+        if not thunks and not thunk_bounds:
+            # Also scan the full raw EXE file for E8/EA/idx thunk tables outside the initial CS slice
+            file_tables = scan_linear_for_thunk_tables(
+                raw,
+                source_label=path.name,
+                min_run=3,
+                is_linear_ram=False,
+                base_segment=load_segment,
+            )
+            if file_tables:
+                meta["thunk_tables"] = [tbl.to_dict() for tbl in file_tables]
+                thunks = [t for tbl in file_tables for t in tbl.thunks]
+                if valid_ovl_ids is not None:
+                    thunks = [t for t in thunks if t.target_overlay_id in valid_ovl_ids]
 
     # If thunks were found (e.g. real E8/EA/idx table) and raw overlays exist after MZ or in .RTL, solve them!
     if thunks and not overlays:
@@ -158,6 +175,10 @@ def load_target(
                 min_starts[cand.name] = 0
         solve_reps = solve_overlay_file_offsets(src_blobs, thunks, align=16, min_start_by_source=min_starts)
         overlays = extract_solved_overlays(src_blobs, solve_reps, thunks)
+        unref = discover_unreferenced_overlays(src_blobs, overlays, min_start_by_source=min_starts)
+        if unref:
+            overlays.extend(unref)
+            overlays.sort(key=lambda o: o.overlay_id)
 
     # Detect target family (Clipper p-code VM, MS Pascal Illegal Pcode, Borland, MS C 5/6, RTLink/MSLINK)
     det = detect_target_family(
@@ -212,8 +233,11 @@ __all__ = [
     "CustomThunkPattern",
     "load_custom_thunk_patterns",
     "build_rtlink_e8_ea_thunk",
+    "ThunkTableCandidate",
+    "scan_linear_for_thunk_tables",
     "scan_rtlink_e8_ea_thunks",
     "solve_overlay_file_offsets",
     "extract_solved_overlays",
+    "discover_unreferenced_overlays",
     "identify_dump_residents",
 ]

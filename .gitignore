@@ -10,3 +10,4 @@ build/
 *.log
 out/
 fixtures/generated/real_rtlink/dump*.bin
+fixtures/generated/field_trial/field_dump*.bin

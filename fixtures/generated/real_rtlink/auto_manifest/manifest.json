@@ -39,7 +39,8 @@
         "confidence": 1.0,
         "conflicts": [],
         "ambiguous_candidates": []
-      }
+      },
+      "metadata": {}
     },
     {
       "overlay_id": 2,
@@ -76,7 +77,8 @@
         "confidence": 1.0,
         "conflicts": [],
         "ambiguous_candidates": []
-      }
+      },
+      "metadata": {}
     },
     {
       "overlay_id": 3,
@@ -118,7 +120,20 @@
         "confidence": 1.0,
         "conflicts": [],
         "ambiguous_candidates": []
-      }
+      },
+      "metadata": {}
+    }
+  ],
+  "thunk_tables": [
+    {
+      "source": "dump1",
+      "phys_addr": "0x10000",
+      "segment": "0x1000",
+      "offset": "0x0000",
+      "entry_count": 8,
+      "stub_size": 9,
+      "pattern_name": "rtlink_e8_ea_idx8",
+      "manager_offset": "0x0280"
     }
   ],
   "thunks": [
@@ -223,6 +238,13 @@
       },
       "match_scores": {
         "0x3000": 1.0
+      },
+      "per_overlay_scores": {
+        "0x3000": {
+          "1": 1.0,
+          "2": 0.0779,
+          "3": 0.0435
+        }
       }
     },
     {
@@ -236,6 +258,13 @@
       },
       "match_scores": {
         "0x3000": 1.0
+      },
+      "per_overlay_scores": {
+        "0x3000": {
+          "1": 0.075,
+          "2": 1.0,
+          "3": 0.0326
+        }
       }
     }
   ],

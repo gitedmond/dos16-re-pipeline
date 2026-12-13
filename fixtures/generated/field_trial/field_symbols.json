@@ -1,0 +1,49 @@
+{
+  "entry_main": {
+    "kind": "code",
+    "overlay_id": null,
+    "offset": "0x0000"
+  },
+  "ovl1_rate_entry": {
+    "kind": "code",
+    "overlay_id": 1,
+    "offset": "0x0000"
+  },
+  "ovl1_call_form_handler": {
+    "kind": "code",
+    "overlay_id": 1,
+    "offset": "0x001E"
+  },
+  "ovl1_thunk_only_target": {
+    "kind": "code",
+    "overlay_id": 1,
+    "offset": "0x002B"
+  },
+  "ovl2_read_ui_flag": {
+    "kind": "code",
+    "overlay_id": 2,
+    "offset": "0x0000"
+  },
+  "ovl2_write_ui_flag_exact": {
+    "kind": "code",
+    "overlay_id": 2,
+    "offset": "0x000A"
+  },
+  "ovl2_decoy_writer_a": {
+    "kind": "code",
+    "overlay_id": 2,
+    "offset": "0x001C"
+  },
+  "ovl3_decoy_bulk": {
+    "kind": "code",
+    "overlay_id": 3,
+    "offset": "0x0000"
+  },
+  "UI_exp_rating_flag": {
+    "kind": "data",
+    "offset": "0x3B58",
+    "struct": "UIState",
+    "field": "exp_rating_flag",
+    "struct_base": "0x3B38"
+  }
+}

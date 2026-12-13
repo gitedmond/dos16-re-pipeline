@@ -174,18 +174,10 @@ def build_other_targets(out_dir: str | Path) -> dict[str, str]:
         encoding="utf-8",
     )
 
-    # 5. MS Pascal "Illegal Pcode" binary (native entry + "Illegal Pcode" runtime message + `PCOD` p-code segment)
-    native_stub, _ = assemble_16bit(
-        """
-        push bp
-        mov bp, sp
-        mov ax, 1
-        pop bp
-        retf
-        """,
-        base_offset=0,
-    )
-    native_padded = native_stub.ljust(0x20, b"\x90")
+    # 5. MS Pascal p-code binary (real 16-bit bytecode interpreter dispatch loop + "Illegal Pcode" + `PCOD` segment)
+    #    `lodsb; xor ah, ah; shl ax, 1; mov bx, ax; jmp word ptr [bx + 0x100]` (`AC 30 E4 D1 E0 89 C3 FF A7 00 01`)
+    pcode_interp_stub = b"\xAC\x30\xE4\xD1\xE0\x89\xC3\xFF\xA7\x00\x01"
+    native_padded = pcode_interp_stub.ljust(0x20, b"\x90")
     pcode_data = b"Illegal Pcode\x00\x00\x00" + b"PCOD" + struct.pack("<H", 32) + bytes(range(32))
     pcode_exe_path = out / "pascal_pcode.exe"
     pcode_exe_path.write_bytes(build_mz_executable(native_padded + pcode_data, initial_cs=0, initial_ip=0))

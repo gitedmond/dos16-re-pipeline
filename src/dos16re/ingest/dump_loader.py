@@ -127,6 +127,10 @@ def load_live_dump(
     for dm in manifest.get("dumps", []):
         res_map = {_parse_int(s): _parse_int(o) for s, o in dm.get("resident_overlays", {}).items()}
         score_map = {_parse_int(s): float(v) for s, v in dm.get("match_scores", {}).items()}
+        per_ovl_map = {
+            _parse_int(s): {_parse_int(oid): float(v) for oid, v in om.items()}
+            for s, om in dm.get("per_overlay_scores", {}).items()
+        }
         dumps.append(
             DumpMapping(
                 dump_id=str(dm["dump_id"]),
@@ -136,6 +140,7 @@ def load_live_dump(
                 ss=_parse_int(dm.get("ss"), 0x5000),
                 resident_overlays=res_map,
                 match_scores=score_map,
+                per_overlay_scores=per_ovl_map,
             )
         )
 
@@ -147,6 +152,10 @@ def load_live_dump(
             tf = base_dir / tf
         if tf.exists():
             traces = load_trace_json(tf)
+
+    metadata = dict(manifest.get("metadata", {}))
+    if "thunk_tables" in manifest:
+        metadata["thunk_tables"] = list(manifest["thunk_tables"])
 
     image = BinaryImage(
         source_path=str(mpath),
@@ -164,7 +173,7 @@ def load_live_dump(
         dumps=dumps,
         rtl_paths=list(manifest.get("rtl_files", [])),
         symbols=dict(manifest.get("symbols", {})),
-        metadata=dict(manifest.get("metadata", {})),
+        metadata=metadata,
     )
     return image, traces
 

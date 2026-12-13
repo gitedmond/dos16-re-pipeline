@@ -519,12 +519,14 @@ def _cmd_build_manifest(args: argparse.Namespace) -> int:
     else:
         print(f"Generated manifest: {res['manifest_path']}")
         print(f"Packer detected:    {res['packer_detected'] or 'none'}")
-        print(f"Thunks detected:    {res['thunks_detected']}")
+        print(f"Thunks detected:    {res['thunks_detected']} across {len(res.get('thunk_tables', []))} candidate table(s)")
+        for tbl in res.get("thunk_tables", []):
+            print(f"  table [{tbl['source']}] @ {tbl['segment']}:{tbl['offset']} (phys {tbl['phys_addr']}): {tbl['entry_count']} entries ({tbl['pattern_name']}, mgr={tbl['manager_offset']})")
         print(f"Overlays solved:    {res['overlays_solved']}")
         for oid, sr in res["solve_reports"].items():
             print(f"  ovl{oid}: {sr['source_file']} @ {sr['solved_file_offset']} ({sr['agreed_count']}/{sr['total_targets']}, conf={sr['confidence']})")
         for dm in res["dumps"]:
-            print(f"  {dm['dump_id']}: residents={dm['resident_overlays']} scores={dm['match_scores']}")
+            print(f"  {dm['dump_id']}: residents={dm['resident_overlays']} scores={dm['match_scores']} per_overlay={dm.get('per_overlay_scores', {})}")
     return 0
 
 
@@ -595,7 +597,12 @@ def _cmd_who_writes(args: argparse.Namespace) -> int:
             extra = f" [dump={w.get('dump_id')} seq={w.get('trace_seq')}]" if w.get("dump_id") or w.get("trace_seq") else ""
             print(f"  [{w['evidence']}] {w['function']} @ {w['flat_addr']} {w['provenance']}: {w['instruction']}{extra}")
         if res["unresolved_indirect_candidates"]:
-            print(f"Unresolved indirect write candidates: {len(res['unresolved_indirect_candidates'])}")
+            cands = res["unresolved_indirect_candidates"]
+            top_n = getattr(args, "top", 10)
+            print(f"Ranked static indirect write candidates (showing top {min(top_n, len(cands))} of {len(cands)}):")
+            for c in cands[:top_n]:
+                why = "; ".join(c.get("reasons", [])) or "unranked indirect store"
+                print(f"  [score={c.get('score', 0):3d}] {c['function']} @ {c['flat_addr']} {c.get('provenance', '')}: {c['instruction']}  ({why})")
     return 0
 
 
@@ -627,13 +634,19 @@ def _cmd_reachable(args: argparse.Namespace) -> int:
         print(f"{res['target']} from {res['from']}: {res['verdict']}")
         if res["reachable"]:
             print("  Proof path: " + " -> ".join(res["proof_nodes"]))
+            for e in res["proof_edges"]:
+                note = f" ({e['note']})" if e.get("note") else ""
+                print(f"    {e['from_function']} @ {e['from_insn']} -> {e['to_function']} [{e['edge_kind']}]{note}")
         else:
             ev = res["search_evidence"]
             print(
                 f"  Search evidence: explored={ev['nodes_explored_from_entry']}, "
                 f"direct_callers={ev['direct_callers']}, thunk_callers={ev['thunk_callers']}, "
+                f"thunk_table_entries={ev.get('thunk_table_entries', 0)}, "
                 f"stored_fn_ptrs={ev['stored_fn_ptr_refs']}"
             )
+            for tc in res.get("thunk_table_callers", [])[:5]:
+                print(f"    thunk table caller: {tc['resident_addr']} ({tc['note']})")
     return 0
 
 
@@ -871,6 +884,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ww = sub.add_parser("who-writes", help="Find all static and trace-confirmed instructions that write to <seg:off | DS:off>")
     _add_common(p_ww)
     p_ww.add_argument("location", help="Target address such as DS:3B58 or 2000:3B58")
+    p_ww.add_argument("--top", type=int, default=10, help="Max ranked static indirect candidates to print in text mode (default: 10)")
     p_ww.add_argument("--json", action="store_true", help="Output JSON")
     p_ww.set_defaults(func_handler=_cmd_who_writes)
 

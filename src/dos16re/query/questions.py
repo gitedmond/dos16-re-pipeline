@@ -23,6 +23,7 @@ from dos16re.decompile.ir import (
 from dos16re.decompile.lifter import lift_function
 from dos16re.decompile.optimize import optimize_ir
 from dos16re.decompile.structuring import negate_cond
+from dos16re.disasm16 import disasm_one_16
 from dos16re.emu.oracle import Dos16Oracle
 from dos16re.flatten.flattener import FlattenedProgram
 from dos16re.flatten.xrefs import XRefDatabase
@@ -67,38 +68,155 @@ def parse_seg_off(spec: str, default_ds: int) -> tuple[int, int]:
 # 1. `who-writes <seg:off | DS:off>`
 # ---------------------------------------------------------------------------
 
+def _expected_struct_displacements(program: FlattenedProgram, off: int) -> set[int]:
+    """Return any known struct field displacement(s) for data offset `off` from symbol metadata."""
+    disps: set[int] = set()
+    for _sym_name, sym_info in program.image.symbols.items():
+        if sym_info.get("kind") != "data":
+            continue
+        off_r = sym_info.get("offset", 0)
+        s_off = int(off_r, 16) if isinstance(off_r, str) else int(off_r)
+        if s_off != off:
+            continue
+        base_r = sym_info.get("struct_base")
+        if base_r is not None:
+            s_base = int(base_r, 16) if isinstance(base_r, str) else int(base_r)
+            disps.add((off - s_base) & 0xFFFF)
+    return disps
+
+
+def _rank_indirect_write_candidate(
+    program: FlattenedProgram,
+    xref_db: XRefDatabase,
+    fn: FunctionInfo | None,
+    insn_addr: int,
+    target_off: int,
+    field_label: str,
+    expected_disps: set[int],
+    reader_overlays: dict[int | None, list[str]],
+    reader_funcs: set[int],
+) -> tuple[int, list[str], str | None, int | None]:
+    """Score and explain a static unresolved indirect write candidate against `DS:target_off`."""
+    score = 0
+    reasons: list[str] = []
+    base_reg: str | None = None
+    disp: int | None = None
+
+    insn = xref_db.insn_by_flat_addr.get(insn_addr)
+    if insn is not None:
+        dec = disasm_one_16(insn.raw_bytes, 0, detail=True)
+        for op in dec.operands:
+            if op.kind == "mem" and (op.mem_base or op.mem_index):
+                base_reg = (op.mem_base or op.mem_index).lower()
+                disp = op.mem_disp
+                break
+
+    # 1. Check backwards within the same function/region for `mov <base_reg>, imm16` near/exact to target_off
+    if insn is not None and base_reg:
+        reg_insns = xref_db.instructions_by_region.get(insn.region_id, [])
+        idx_cur = -1
+        for i, ri in enumerate(reg_insns):
+            if ri.flat_addr == insn_addr:
+                idx_cur = i
+                break
+        if idx_cur > 0:
+            min_addr = fn.flat_addr if fn else 0
+            for back in range(idx_cur - 1, max(-1, idx_cur - 16), -1):
+                prev = reg_insns[back]
+                if prev.flat_addr < min_addr:
+                    break
+                pdec = disasm_one_16(prev.raw_bytes, 0, detail=True)
+                if len(pdec.operands) >= 2 and pdec.operands[0].kind == "reg" and pdec.operands[0].text.lower() == base_reg:
+                    if prev.mnemonic == "mov" and pdec.operands[1].kind == "imm" and pdec.operands[1].imm is not None:
+                        imm = pdec.operands[1].imm & 0xFFFF
+                        d_val = disp or 0
+                        eff = (imm + d_val) & 0xFFFF
+                        if eff == target_off:
+                            score += 100
+                            reasons.append(
+                                f"exact base+disp match: {base_reg}=0x{imm:04X} + 0x{d_val & 0xFFFF:X} == 0x{target_off:04X}"
+                            )
+                        elif abs(eff - target_off) <= 0x100 or abs(imm - target_off) <= 0x100:
+                            score += 50
+                            reasons.append(
+                                f"base register {base_reg} loaded near target (0x{imm:04X} vs 0x{target_off:04X})"
+                            )
+                    break
+
+    # 2. Matching register-relative displacement
+    if disp is not None:
+        if disp in expected_disps:
+            score += 35
+            reasons.append(f"matching displacement +0x{disp:02X} for {field_label}")
+        elif disp > 0 and ((target_off - disp) & 0xF) == 0:
+            score += 15
+            reasons.append(f"paragraph-aligned displacement +0x{disp:02X} for 0x{target_off:04X}")
+
+    # 3. Same function / same overlay as known readers of `DS:target_off`
+    cand_ovl = fn.overlay_id if fn is not None else program.provenance_for_flat_addr(insn_addr)[0]
+    if fn is not None and fn.flat_addr in reader_funcs:
+        score += 40
+        reasons.append(f"same function as known reader ({fn.name})")
+    elif cand_ovl in reader_overlays:
+        rnames = ", ".join(sorted(set(reader_overlays[cand_ovl]))[:3])
+        score += 25
+        reasons.append(f"same overlay as known reader ({rnames})")
+
+    return score, reasons, base_reg, disp
+
+
 def query_who_writes(
     program: FlattenedProgram,
     xref_db: XRefDatabase,
     functions: dict[int, FunctionInfo],
     target_spec: str,
 ) -> dict[str, Any]:
-    """Find every instruction that can write to `target_spec` (static direct + trace-confirmed indirect + candidates)."""
+    """Find every instruction that can write to `target_spec` (static direct + trace-confirmed indirect + ranked candidates)."""
     seg, off = parse_seg_off(target_spec, program.data_region.runtime_segment)
     target_flat = program.data_flat_addr(off)
     if target_flat is None:
         target_flat = program.data_region.flat_base + off
     fmap = _field_map(program)
     field_label = fmap.get(off, f"DS:0x{off:04X}")
+    expected_disps = _expected_struct_displacements(program, off)
+
+    # Identify known readers of `target_flat` so static indirect write candidates can be ranked by co-locality
+    reader_overlays: dict[int | None, list[str]] = {}
+    reader_funcs: set[int] = set()
+    for xr in xref_db.xrefs:
+        if xr.kind in ("data_read", "indirect_read") and xr.to_addr == target_flat:
+            rfn = _containing_function(xr.from_addr, functions)
+            rovl = rfn.overlay_id if rfn is not None else program.provenance_for_flat_addr(xr.from_addr)[0]
+            reader_overlays.setdefault(rovl, []).append(rfn.name if rfn else f"0x{xr.from_addr:08X}")
+            if rfn is not None:
+                reader_funcs.add(rfn.flat_addr)
 
     confirmed_writers: list[dict[str, Any]] = []
     static_indirect_candidates: list[dict[str, Any]] = []
     seen_pcs: set[int] = set()
 
-    # 1. Trace-confirmed writes from FunctionInfo.indirect_accesses (carries dump_id, seq, base_reg/value)
+    # 1. Trace-confirmed writes from FunctionInfo.indirect_accesses (carries runtime trace CS:IP, dump_id, seq)
     for fn in functions.values():
         for ia in fn.indirect_accesses:
             if ia.get("access_kind") == "write" and ia.get("effective_offset") == off:
                 pc_flat = int(ia["pc_flat_addr"], 16)
                 seen_pcs.add(pc_flat)
                 insn = xref_db.insn_by_flat_addr.get(pc_flat)
-                ovl_id, oseg, ooff = program.provenance_for_flat_addr(pc_flat)
+                ovl_id, flatten_seg, ooff = program.provenance_for_flat_addr(pc_flat)
+                # Prefer the actual runtime segment from the trace over the overlay's flatten-time segment!
+                trace_cs = ia.get("trace_cs")
+                trace_ip = ia.get("trace_ip")
+                disp_seg = int(trace_cs) if trace_cs else flatten_seg
+                disp_off = int(trace_ip) if trace_ip is not None else ooff
+                ovl_tag = f"ovl{ovl_id}" if ovl_id is not None else "resident"
                 confirmed_writers.append(
                     {
                         "evidence": "trace_confirmed_indirect",
                         "function": fn.name,
                         "flat_addr": f"0x{pc_flat:08X}",
-                        "provenance": f"({'ovl' + str(ovl_id) if ovl_id is not None else 'resident'}, {oseg:04X}:{ooff:04X})",
+                        "provenance": f"({ovl_tag}, {disp_seg:04X}:{disp_off:04X})",
+                        "runtime_seg": f"0x{disp_seg:04X}",
+                        "flatten_seg": f"0x{flatten_seg:04X}",
                         "instruction": f"{insn.mnemonic} {insn.op_str}".strip() if insn else ia.get("expr", ""),
                         "expr": ia.get("expr"),
                         "base_reg": ia.get("base_reg"),
@@ -132,15 +250,34 @@ def query_who_writes(
         elif xr.kind == "indirect_write" and xr.to_addr == 0 and xr.from_addr not in seen_pcs:
             fn = _containing_function(xr.from_addr, functions)
             insn = xref_db.insn_by_flat_addr.get(xr.from_addr)
+            ovl_id, oseg, ooff = program.provenance_for_flat_addr(xr.from_addr)
+            score, reasons, base_reg, disp = _rank_indirect_write_candidate(
+                program,
+                xref_db,
+                fn,
+                xr.from_addr,
+                off,
+                field_label,
+                expected_disps,
+                reader_overlays,
+                reader_funcs,
+            )
             static_indirect_candidates.append(
                 {
                     "evidence": "static_unresolved_indirect_candidate",
                     "function": fn.name if fn else "unknown",
                     "flat_addr": f"0x{xr.from_addr:08X}",
+                    "provenance": f"({'ovl' + str(ovl_id) if ovl_id is not None else 'resident'}, {oseg:04X}:{ooff:04X})",
                     "instruction": f"{insn.mnemonic} {insn.op_str}".strip() if insn else xr.note,
+                    "base_reg": base_reg,
+                    "displacement": disp,
+                    "score": score,
+                    "reasons": reasons,
                     "note": xr.note,
                 }
             )
+
+    static_indirect_candidates.sort(key=lambda c: (-c["score"], c["flat_addr"]))
 
     return {
         "target": f"{seg:04X}:{off:04X}",
@@ -149,6 +286,7 @@ def query_who_writes(
         "field": field_label,
         "confirmed_writer_count": len(confirmed_writers),
         "writers": confirmed_writers,
+        "total_candidate_count": len(static_indirect_candidates),
         "unresolved_indirect_candidates": static_indirect_candidates,
     }
 
@@ -205,6 +343,11 @@ def query_reachable(
         if xr.kind in ("call", "thunk_call") and xr.to_addr in functions:
             caller_fn = _containing_function(xr.from_addr, functions)
             if caller_fn is not None:
+                edge_note = (
+                    f"reached via thunk idx {xr.via_thunk_id}"
+                    if xr.via_thunk_id is not None
+                    else (xr.note or "")
+                )
                 edge = {
                     "from_function": caller_fn.name,
                     "from_insn": f"0x{xr.from_addr:08X}",
@@ -212,9 +355,22 @@ def query_reachable(
                     "to_addr": f"0x{xr.to_addr:08X}",
                     "edge_kind": xr.kind,
                     "via_thunk_id": xr.via_thunk_id,
+                    "note": edge_note,
                 }
                 adj[caller_fn.flat_addr].append((xr.to_addr, edge))
                 reverse_callers[xr.to_addr].append(edge)
+
+    # Thunk table entries targeting `target_addr` are themselves incoming callers (runtime dispatch/indirect thunk calls)
+    thunk_table_callers: list[dict[str, Any]] = [
+        {
+            "thunk_id": t.thunk_id,
+            "resident_addr": str(t.resident_addr),
+            "pattern_name": t.pattern_name,
+            "note": f"reached via thunk idx {t.thunk_id}",
+        }
+        for t in program.thunks
+        if t.resolved_flat_addr == target_addr
+    ]
 
     stored_ptrs = _discover_stored_function_pointers(program, functions)
     stored_for_target = [p for p in stored_ptrs if p["target_flat_addr"] == target_addr]
@@ -273,32 +429,47 @@ def query_reachable(
         return {
             "reachable": True,
             "verdict": "reachable",
+            "is_dead": False,
             "from": from_fn.name,
             "target": target_fn.name,
             "target_flat_addr": f"0x{target_addr:08X}",
             "proof_nodes": nodes,
             "proof_edges": edges,
+            "thunk_table_callers": thunk_table_callers,
         }
 
     all_callers = reverse_callers.get(target_addr, [])
     direct_callers = [c for c in all_callers if c["edge_kind"] == "call"]
     thunk_callers = [c for c in all_callers if c["edge_kind"] == "thunk_call"]
-    is_dead = len(all_callers) == 0 and len(stored_for_target) == 0
+    is_dead = len(all_callers) == 0 and len(stored_for_target) == 0 and len(thunk_table_callers) == 0
+
+    if is_dead:
+        verdict = "no caller anywhere (dead)"
+    elif thunk_table_callers:
+        verdict = (
+            f"reached via thunk idx {thunk_table_callers[0]['thunk_id']} "
+            f"(thunk table entry; no static call path from {from_fn.name})"
+        )
+    else:
+        verdict = f"unreachable from {from_fn.name}"
 
     return {
         "reachable": False,
-        "verdict": "no caller anywhere (dead)" if is_dead else f"unreachable from {from_fn.name}",
+        "verdict": verdict,
         "is_dead": is_dead,
         "from": from_fn.name,
         "target": target_fn.name,
         "target_flat_addr": f"0x{target_addr:08X}",
+        "thunk_table_callers": thunk_table_callers,
         "search_evidence": {
             "nodes_explored_from_entry": len(visited_order),
             "total_functions_scanned": len(functions),
             "direct_callers": len(direct_callers),
             "thunk_callers": len(thunk_callers),
+            "thunk_table_entries": len(thunk_table_callers),
             "stored_fn_ptr_refs": len(stored_for_target),
             "callers_elsewhere": all_callers,
+            "thunk_table_callers": thunk_table_callers,
         },
     }
 

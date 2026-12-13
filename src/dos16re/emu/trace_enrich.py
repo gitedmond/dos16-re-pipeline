@@ -159,6 +159,8 @@ def enrich_with_traces(
 
             detail = {
                 "pc_flat_addr": f"0x{pc_flat:08X}",
+                "trace_cs": ma.pc_seg,
+                "trace_ip": ma.pc_off,
                 "function": func.name if func else "unknown",
                 "access_kind": acc_kind,
                 "expr": f"{ma.seg_reg}:[{ma.base_reg}{ma.displacement:+d}]" if ma.base_reg else f"{ma.seg_reg}:[0x{ma.effective_offset:04X}]",

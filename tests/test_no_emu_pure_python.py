@@ -136,3 +136,26 @@ def test_no_emu_other_targets_static_detection(capsys):
     pcode = json.loads(capsys.readouterr().out)
     assert pcode["target_kind"] == "ms_pascal_pcode"
     assert len(pcode["pcode_segments"]) == 1
+
+
+def test_no_emu_field_trial_pcode_and_packed_root_detection(capsys):
+    field_dir = GEN_DIR / "field_trial"
+    assert (field_dir / "native_pascal_with_errstr.exe").exists()
+
+    # Native MS Pascal containing "Illegal Pcode" RTL error string must NOT be mislabeled p-code
+    assert main(["--no-emu", "inspect", str(field_dir / "native_pascal_with_errstr.exe"), "--json"]) == 0
+    native = json.loads(capsys.readouterr().out)
+    assert native["target_kind"] != "ms_pascal_pcode"
+    assert native["pcode_segments"] == []
+
+    # Genuine p-code binary (interpreter dispatch loop + PCOD segment) IS labeled ms_pascal_pcode
+    assert main(["--no-emu", "inspect", str(field_dir / "real_pascal_pcode.exe"), "--json"]) == 0
+    real_pc = json.loads(capsys.readouterr().out)
+    assert real_pc["target_kind"] == "ms_pascal_pcode"
+    assert len(real_pc["pcode_segments"]) == 1
+
+    # Signatureless packed root (high entropy + 0 relocations) IS detected as packed_use_dump
+    assert main(["--no-emu", "inspect", str(field_dir / "field_rtlink.exe"), "--json"]) == 0
+    packed = json.loads(capsys.readouterr().out)
+    assert packed["packer_status"] == "packed_use_dump"
+    assert packed["packer_detected"] is not None

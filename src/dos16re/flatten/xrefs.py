@@ -168,7 +168,8 @@ def disassemble_region(program: FlattenedProgram, region: FlatRegion) -> list[Di
     thunk_spans: dict[int, int] = {}
     if region.kind == "resident":
         for t in program.thunks:
-            thunk_spans[t.resident_offset] = t.stub_size
+            if t.resident_segment == region.runtime_segment:
+                thunk_spans[t.resident_offset] = t.stub_size
 
     # Known code resync boundaries (symbols, entry points, thunk targets) so inter-function NUL padding never desyncs decoding
     resync_offsets: set[int] = set()
@@ -378,24 +379,25 @@ def build_xref_database(program: FlattenedProgram) -> XRefDatabase:
                 index_name = op.mem_index
                 disp = op.mem_disp
 
-                # Direct global offset `[0x0010]`
+                # Direct global offset `[0x0010]` (supports both initialized data and BSS/zero-trimmed DS offsets)
                 if not base_name and not index_name:
                     off = disp & 0xFFFF
                     data_flat = program.data_flat_addr(off)
-                    if data_flat is not None:
-                        kind = "data_write" if is_write else "data_read"
-                        if off in string_by_data_off:
-                            kind = "string"
-                        db.xrefs.append(
-                            XRef(
-                                from_addr=insn.flat_addr,
-                                to_addr=data_flat,
-                                kind=kind,
-                                from_region=region.region_id,
-                                to_region="data",
-                                note=f"{op.mem_seg}:[0x{off:04X}]",
-                            )
+                    if data_flat is None:
+                        data_flat = program.data_region.flat_base + off
+                    kind = "data_write" if is_write else "data_read"
+                    if off in string_by_data_off:
+                        kind = "string"
+                    db.xrefs.append(
+                        XRef(
+                            from_addr=insn.flat_addr,
+                            to_addr=data_flat,
+                            kind=kind,
+                            from_region=region.region_id,
+                            to_region="data",
+                            note=f"{op.mem_seg}:[0x{off:04X}]",
                         )
+                    )
                 else:
                     # Check indirect register-relative access via DI, SI, BX (non-BP stack)
                     m = _INDIRECT_RE.search(insn.op_str)

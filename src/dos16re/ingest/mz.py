@@ -96,11 +96,21 @@ def detect_known_packer_signature(raw: bytes, header: MZHeader) -> str | None:
     if b"PACKED" in header_area or b"CUSTOMPK" in header_area or b"CUSTPK" in stub:
         return "UNKNOWN_CUSTOM_PACKER"
 
-    # High-entropy heuristic on the MZ root image: real uncompressed 16-bit code has Shannon entropy ~4.5-6.5
+    # Structural packed-root heuristics: entropy + missing/odd relocation table (catches signatureless packers)
     mz_img = raw[header.header_size : header.image_end_offset]
-    if len(mz_img) >= 512:
+    if len(mz_img) >= 512 and b"ZPK1" not in mz_img[:64]:
         ent = _shannon_entropy(mz_img)
-        if ent >= 7.35 and b"ZPK1" not in mz_img[:64]:
+        odd_reloc_table = header.reloc_count > 0 and (
+            header.reloc_table_offset < 0x1C
+            or header.reloc_table_offset + header.reloc_count * 4 > header.header_size
+        )
+        if odd_reloc_table and ent >= 5.5:
+            return "PACKED_ODD_RELOC_TABLE"
+        if header.reloc_count == 0 and ent >= 6.0:
+            return "PACKED_NO_RELOCS_HIGH_ENTROPY"
+        if header.reloc_count <= 1 and len(mz_img) >= 4096 and ent >= 6.2:
+            return "PACKED_SPARSE_RELOCS_HIGH_ENTROPY"
+        if ent >= 7.2:
             return "HIGH_ENTROPY_PACKED"
 
     return None

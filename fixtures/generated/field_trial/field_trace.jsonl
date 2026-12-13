@@ -1,0 +1,1 @@
+{"seq": 108, "cs": "0x4F18", "ip": "0x0013", "op": "w", "seg": "0x3000", "off": "0x3B58", "size": 1, "value": 1, "dump_id": "dump2", "overlay_id": 2, "base_reg": "di", "base_value": "0x3B38", "displacement": 32, "regs": {"di": "0x3B38", "ds": "0x3000"}}

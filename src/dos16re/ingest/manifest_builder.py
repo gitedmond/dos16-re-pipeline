@@ -9,9 +9,11 @@ from typing import Any
 
 from dos16re.ingest.mz import detect_known_packer_signature, parse_mz_header
 from dos16re.ingest.rtlink import (
+    discover_unreferenced_overlays,
     extract_solved_overlays,
     identify_dump_residents,
     parse_overlay_reloc_table,
+    scan_linear_for_thunk_tables,
     scan_thunk_table,
     solve_overlay_file_offsets,
 )
@@ -132,8 +134,43 @@ def build_manifest_from_dumps(
     last_dnz = ((last_dnz + 15) // 16) * 16
     data_bytes = data_bytes[: min(len(data_bytes), max(last_dnz, 0x200))]
 
-    # Detect RTLink thunks automatically in unpacked resident RAM (`E8/EA/idx` or `INT 3Fh`)
-    thunks = scan_thunk_table(resident_bytes, resident_segment=primary.cs)
+    # Detect RTLink thunks across the ENTIRE 1 MB dump (not just the 64 KB at entry CS) AND raw files!
+    thunk_tables = scan_linear_for_thunk_tables(
+        dump0_bytes,
+        source_label=primary.dump_id,
+        min_run=3,
+        primary_cs=primary.cs,
+        resident_size=len(resident_bytes),
+        is_linear_ram=True,
+    )
+    thunks = [t for tbl in thunk_tables for t in tbl.thunks]
+
+    # Also scan the primary resident segment for INT 3Fh / non-E8-EA thunk patterns not already covered
+    seen_thunk_keys = {(t.resident_segment, t.resident_offset) for t in thunks}
+    res_thunks = scan_thunk_table(resident_bytes, resident_segment=primary.cs)
+    for rt in res_thunks:
+        if (rt.resident_segment, rt.resident_offset) not in seen_thunk_keys:
+            seen_thunk_keys.add((rt.resident_segment, rt.resident_offset))
+            thunks.append(rt)
+
+    # Also scan the raw EXE file for E8/EA/idx thunk tables if none were found in the dump
+    file_tables = scan_linear_for_thunk_tables(
+        exe_raw,
+        source_label=exe_p.name,
+        min_run=3,
+        is_linear_ram=False,
+        base_segment=primary.cs,
+    )
+    if file_tables and not thunk_tables:
+        thunk_tables.extend(file_tables)
+        for tbl in file_tables:
+            for ft in tbl.thunks:
+                if (ft.resident_segment, ft.resident_offset) not in seen_thunk_keys:
+                    seen_thunk_keys.add((ft.resident_segment, ft.resident_offset))
+                    thunks.append(ft)
+
+    for idx, t in enumerate(thunks):
+        t.thunk_id = idx
 
     # Assemble candidate raw file sources: `.EXE` tail after MZ image + every `.RTL`/`.OVL` library
     source_blobs: dict[str, bytes] = {exe_p.name: exe_raw}
@@ -187,6 +224,15 @@ def build_manifest_from_dumps(
         reloc_tables=reloc_tables,
         explicit_sizes=explicit_sizes,
     )
+    # Also discover overlays never referenced by the thunk table (e.g. contiguous form handlers after last thunked overlay)
+    unreferenced_ovls = discover_unreferenced_overlays(
+        source_blobs,
+        overlays,
+        min_start_by_source=min_starts,
+    )
+    if unreferenced_ovls:
+        overlays.extend(unreferenced_ovls)
+        overlays.sort(key=lambda o: o.overlay_id)
 
     # Candidate runtime overlay segments to inspect across ALL N dumps
     cand_segs = set(candidate_overlay_segments or [])
@@ -236,6 +282,7 @@ def build_manifest_from_dumps(
                     for r in ovl.relocations
                 ],
                 "solve_report": ovl.solve_report.to_dict() if ovl.solve_report else None,
+                "metadata": ovl.metadata,
             }
         )
 
@@ -265,6 +312,7 @@ def build_manifest_from_dumps(
         "resident_bin": "resident.bin",
         "data_bin": "data.bin",
         "overlays": ovl_manifest_list,
+        "thunk_tables": [tbl.to_dict() for tbl in thunk_tables],
         "thunks": [
             {
                 "thunk_id": t.thunk_id,
@@ -295,6 +343,7 @@ def build_manifest_from_dumps(
         "manifest_path": str(manifest_path),
         "packer_detected": packer,
         "thunks_detected": len(thunks),
+        "thunk_tables": [tbl.to_dict() for tbl in thunk_tables],
         "overlays_solved": len(overlays),
         "solve_reports": {str(k): v.to_dict() for k, v in solve_reports.items()},
         "dumps": [dm.to_dict() for dm in dump_mappings],

@@ -28,10 +28,11 @@ Response:
   "data": {
     "manifest_path": "str",
     "packer_detected": "str|null",
-    "thunks_detected": 8,
-    "overlays_solved": 3,
+    "thunks_detected": 223,
+    "thunk_tables": [{"source": "dump1", "phys_addr": "0x18000", "segment": "0x1800", "offset": "0x0000", "entry_count": 107, "stub_size": 9, "pattern_name": "rtlink_e8_ea_idx8", "manager_offset": "0x0600"}],
+    "overlays_solved": 4,
     "solve_reports": {"1": {"overlay_id": 1, "source_file": "str", "solved_file_offset": "0x...", "agreed_count": 3, "total_targets": 3, "confidence": 1.0, "conflicts": []}},
-    "dumps": [{"dump_id": "dump1", "cs": "0x1000", "ds": "0x2000", "ss": "0x5000", "resident_overlays": {"0x3000": 1}, "match_scores": {"0x3000": 1.0}}]
+    "dumps": [{"dump_id": "dump1", "cs": "0x1000", "ds": "0x3000", "ss": "0x7000", "resident_overlays": {"0x5729": 1}, "match_scores": {"0x5729": 1.0}, "per_overlay_scores": {"0x5729": {"1": 1.0, "2": 0.12}}}]
   }
 }
 ```
@@ -62,16 +63,17 @@ Response:
 ```
 Note: On Clipper/dBASE p-code VM targets, stops cleanly with `ok: false, error.code: "clipper_pcode_vm"`.
 
-### 7. `dos16re [--no-emu] who-writes <target> <seg:off | DS:off> --json`
+### 7. `dos16re [--no-emu] who-writes <target> <seg:off | DS:off> [--top 10] --json`
 Response:
 ```json
 {
   "schema_version": 1, "ok": true, "command": "who-writes",
   "data": {
-    "target": "2000:3B58", "target_offset": "0x3B58", "target_flat_addr": "0x00023B58", "field": "PolicyRec.exp_rating_flag",
+    "target": "3000:3B58", "target_offset": "0x3B58", "target_flat_addr": "0x00023B58", "field": "UIState.exp_rating_flag",
     "confirmed_writer_count": 1,
-    "writers": [{"evidence": "trace_confirmed_indirect|static_direct", "function": "str", "flat_addr": "0x...", "provenance": "str", "instruction": "str", "base_reg": "di", "base_value": "0x3B38", "displacement": 32, "dump_id": "dump2", "trace_seq": 41}],
-    "unresolved_indirect_candidates": []
+    "writers": [{"evidence": "trace_confirmed_indirect|static_direct", "function": "str", "flat_addr": "0x...", "provenance": "(ovl2, 4F18:0013)", "runtime_seg": "0x4F18", "flatten_seg": "0x5729", "instruction": "str", "base_reg": "di", "base_value": "0x3B38", "displacement": 32, "dump_id": "dump2", "trace_seq": 108}],
+    "total_candidate_count": 32,
+    "unresolved_indirect_candidates": [{"function": "str", "flat_addr": "0x...", "provenance": "str", "instruction": "str", "score": 160, "reasons": ["exact base+disp match: ...", "same overlay as known reader (...)"]}]
   }
 }
 ```
@@ -82,10 +84,12 @@ Response:
 {
   "schema_version": 1, "ok": true, "command": "reachable",
   "data": {
-    "reachable": true, "verdict": "reachable | no caller anywhere (dead) | unreachable from <entry>",
+    "reachable": true, "is_dead": false,
+    "verdict": "reachable | reached via thunk idx N (...) | no caller anywhere (dead) | unreachable from <entry>",
     "from": "str", "target": "str", "target_flat_addr": "0x...",
     "proof_nodes": ["entry", "...", "target"],
-    "proof_edges": [{"from_function": "str", "from_insn": "0x...", "to_function": "str", "to_addr": "0x...", "edge_kind": "thunk_call|call|stored_far_fn_ptr", "via_thunk_id": 0}]
+    "proof_edges": [{"from_function": "str", "from_insn": "0x...", "to_function": "str", "to_addr": "0x...", "edge_kind": "thunk_call|call|stored_far_fn_ptr", "via_thunk_id": 0, "note": "reached via thunk idx 0"}],
+    "thunk_table_callers": [{"thunk_id": 0, "resident_addr": "1800:0000", "pattern_name": "rtlink_e8_ea_idx8", "note": "reached via thunk idx 0"}]
   }
 }
 ```

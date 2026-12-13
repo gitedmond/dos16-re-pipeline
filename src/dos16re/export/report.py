@@ -55,9 +55,22 @@ def _render_who_writes_md(res: dict[str, Any], program: FlattenedProgram) -> str
         lines.append("_No confirmed writers found._")
 
     if res["unresolved_indirect_candidates"]:
-        lines.extend(["", "## Unresolved Indirect Write Candidates", ""])
-        for c in res["unresolved_indirect_candidates"]:
-            lines.append(f"- `{c['function']}` @ `{c['flat_addr']}`: `{c['instruction']}` ({c['note']})")
+        cands = res["unresolved_indirect_candidates"]
+        lines.extend(
+            [
+                "",
+                f"## Ranked Static Indirect Write Candidates (Top {min(15, len(cands))} of {len(cands)})",
+                "",
+                "| Score | Function | Provenance | Instruction | Ranking Reasons |",
+                "| :---: | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for c in cands[:15]:
+            why = "; ".join(c.get("reasons", [])) or c.get("note", "-")
+            lines.append(
+                f"| `{c.get('score', 0)}` | `{c['function']}` | `{c.get('provenance', '-')}` | "
+                f"`{c['instruction']}` | {why} |"
+            )
 
     if program.dump_mappings:
         lines.extend(["", "## Dump Resident Map", ""])
@@ -84,14 +97,15 @@ def _render_reachable_md(res: dict[str, Any], program: FlattenedProgram) -> str:
                 "",
                 " -> ".join(f"`{n}`" for n in res["proof_nodes"]),
                 "",
-                "| Step | Caller | Call Site | Edge Kind | Thunk ID | Callee | Target Addr |",
-                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+                "| Step | Caller | Call Site | Edge Kind | Thunk ID | Note | Callee | Target Addr |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
             ]
         )
         for idx, e in enumerate(res["proof_edges"], start=1):
             tid = str(e["via_thunk_id"]) if e["via_thunk_id"] is not None else "-"
+            note = e.get("note") or "-"
             lines.append(
-                f"| {idx} | `{e['from_function']}` | `{e['from_insn']}` | `{e['edge_kind']}` | `{tid}` | `{e['to_function']}` | `{e['to_addr']}` |"
+                f"| {idx} | `{e['from_function']}` | `{e['from_insn']}` | `{e['edge_kind']}` | `{tid}` | {note} | `{e['to_function']}` | `{e['to_addr']}` |"
             )
     else:
         ev = res["search_evidence"]
@@ -102,9 +116,12 @@ def _render_reachable_md(res: dict[str, Any], program: FlattenedProgram) -> str:
                 f"- Functions explored from `{res['from']}`: `{ev['nodes_explored_from_entry']}` / `{ev['total_functions_scanned']}`",
                 f"- Direct callers anywhere: `{ev['direct_callers']}`",
                 f"- Thunk callers anywhere: `{ev['thunk_callers']}`",
+                f"- Thunk table entries targeting function: `{ev.get('thunk_table_entries', 0)}`",
                 f"- Stored function-pointer references in data segment: `{ev['stored_fn_ptr_refs']}`",
             ]
         )
+        for tc in res.get("thunk_table_callers", [])[:10]:
+            lines.append(f"  - Thunk table entry `{tc['resident_addr']}`: {tc['note']}")
     return "\n".join(lines) + "\n"
 
 

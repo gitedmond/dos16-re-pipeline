@@ -93,6 +93,158 @@ def build_rtlink_e8_ea_thunk(
     )
 
 
+@dataclass
+class ThunkTableCandidate:
+    """One contiguous E8/EA/idx RTLink thunk table discovered in a 1 MB dump or raw binary file."""
+
+    source: str
+    phys_addr: int
+    segment: int
+    offset: int
+    entry_count: int
+    stub_size: int
+    pattern_name: str
+    manager_offset: int
+    thunks: list[ThunkEntry]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "phys_addr": f"0x{self.phys_addr:05X}",
+            "segment": f"0x{self.segment:04X}",
+            "offset": f"0x{self.offset:04X}",
+            "entry_count": self.entry_count,
+            "stub_size": self.stub_size,
+            "pattern_name": self.pattern_name,
+            "manager_offset": f"0x{self.manager_offset:04X}",
+        }
+
+
+def scan_linear_for_thunk_tables(
+    blob: bytes,
+    *,
+    source_label: str = "dump",
+    min_run: int = 3,
+    primary_cs: int | None = None,
+    resident_size: int = 0,
+    start_thunk_id: int = 0,
+    is_linear_ram: bool = True,
+    base_segment: int = 0x1000,
+) -> list[ThunkTableCandidate]:
+    """Scan an entire 1 MB linear RAM dump (or raw EXE/RTL file) for packed E8/EA/idx thunk tables.
+
+    Unlike single-segment scanning, this finds all RTLink thunk tables anywhere in the 1 MB address
+    space (including large 100+ entry tables outside the dump's entry CS) and reports each candidate
+    table with its entry count, segment:offset, and decoded ThunkEntry list.
+    """
+    n = len(blob)
+    if n < 9 * min_run:
+        return []
+
+    tables: list[ThunkTableCandidate] = []
+    next_id = start_thunk_id
+    pos = 0
+    end = n
+    res_phys = (primary_cs << 4) if primary_cs is not None else -1
+    res_end = res_phys + resident_size if primary_cs is not None else -1
+
+    def _measure_run(run_start: int, idx_size: int) -> list[tuple[int, int, int, int, int]]:
+        stride = 8 + idx_size
+        entries: list[tuple[int, int, int, int, int]] = []
+        cur = run_start
+        expected_mgr: int | None = None
+        while cur + stride <= end:
+            if blob[cur] != 0xE8 or blob[cur + 3] != 0xEA:
+                break
+            rel16 = struct.unpack_from("<h", blob, cur + 1)[0]
+            mgr_off = (cur + 3 + rel16) & 0xFFFF
+            if expected_mgr is None:
+                expected_mgr = mgr_off
+            elif mgr_off != expected_mgr:
+                break
+            tgt_off, tgt_seg = struct.unpack_from("<HH", blob, cur + 4)
+            ovl_idx = blob[cur + 8] if idx_size == 1 else struct.unpack_from("<H", blob, cur + 8)[0]
+            if ovl_idx > 1024:
+                break
+            entries.append((cur, mgr_off, tgt_off, tgt_seg, ovl_idx))
+            cur += stride
+        return entries
+
+    while pos + 9 <= end:
+        idx_e8 = blob.find(b"\xE8", pos, end - 8)
+        if idx_e8 < 0:
+            break
+        pos = idx_e8
+        if blob[pos + 3] != 0xEA:
+            pos += 1
+            continue
+
+        run_9 = _measure_run(pos, idx_size=1)
+        run_10 = _measure_run(pos, idx_size=2)
+        if len(run_10) > len(run_9) and len(run_10) >= min_run:
+            chosen, idx_size = run_10, 2
+        elif len(run_9) >= min_run:
+            chosen, idx_size = run_9, 1
+        elif len(run_10) >= min_run:
+            chosen, idx_size = run_10, 2
+        else:
+            pos += 1
+            continue
+
+        stride = 8 + idx_size
+        pat_name = "rtlink_e8_ea_idx8" if idx_size == 1 else "rtlink_e8_ea_idx16"
+        run_phys = chosen[0][0]
+        if is_linear_ram:
+            if res_phys <= run_phys < res_end:
+                tbl_seg = primary_cs if primary_cs is not None else (run_phys >> 4)
+                seg_base_phys = tbl_seg << 4
+            else:
+                tbl_seg = (run_phys >> 4) & 0xFFFF
+                seg_base_phys = tbl_seg << 4
+        else:
+            tbl_seg = base_segment
+            seg_base_phys = 0
+
+        tbl_off = (run_phys - seg_base_phys) & 0xFFFF
+        rel0 = struct.unpack_from("<h", blob, run_phys + 1)[0]
+        mgr_in_seg = (tbl_off + 3 + rel0) & 0xFFFF
+
+        tbl_thunks: list[ThunkEntry] = []
+        for e_phys, _raw_mgr, tgt_off, tgt_seg, ovl_idx in chosen:
+            e_off = (e_phys - seg_base_phys) & 0xFFFF
+            tbl_thunks.append(
+                ThunkEntry(
+                    thunk_id=next_id,
+                    resident_segment=tbl_seg,
+                    resident_offset=e_off,
+                    stub_size=stride,
+                    pattern_name=pat_name,
+                    target_overlay_id=ovl_idx,
+                    target_offset=tgt_off,
+                    manager_offset=mgr_in_seg,
+                    target_seg=tgt_seg,
+                )
+            )
+            next_id += 1
+
+        tables.append(
+            ThunkTableCandidate(
+                source=source_label,
+                phys_addr=run_phys,
+                segment=tbl_seg,
+                offset=tbl_off,
+                entry_count=len(tbl_thunks),
+                stub_size=stride,
+                pattern_name=pat_name,
+                manager_offset=mgr_in_seg,
+                thunks=tbl_thunks,
+            )
+        )
+        pos = run_phys + len(chosen) * stride
+
+    return tables
+
+
 def scan_rtlink_e8_ea_thunks(
     resident_code: bytes,
     resident_segment: int,
@@ -194,8 +346,6 @@ def is_16bit_prologue(buf: bytes, pos: int) -> tuple[bool, float, str]:
             return True, 1.0, "push_bp_mov_bp_sp_sub_sp_imm16"
         if rem >= 5 and buf[pos + 3] == 0x83 and buf[pos + 4] == 0xEC:
             return True, 1.0, "push_bp_mov_bp_sp_sub_sp_imm8"
-        if rem >= 4 and buf[pos + 3] in (0x56, 0x57, 0x1E, 0x8B, 0x89, 0xB8, 0x33, 0x31, 0xFF, 0x68, 0xCD, 0x9B, 0xD8, 0xD9, 0xDD):
-            return True, 0.98, "push_bp_mov_bp_sp"
         return True, 0.95, "push_bp_mov_bp_sp"
 
     # Far Pascal / MS C `mov ax, ds; push bp; mov bp, sp` (`8C D8 55 8B EC` / `8C D8 55 89 E5`)
@@ -226,10 +376,13 @@ def solve_overlay_file_offsets(
     Returns `{overlay_id: OverlaySolveReport}` with agreement counts, confidence, and conflicts.
     """
     targets_by_ovl: dict[int, list[int]] = {}
+    seg_by_ovl: dict[int, int] = {}
     for t in thunks:
         targets_by_ovl.setdefault(t.target_overlay_id, [])
         if t.target_offset not in targets_by_ovl[t.target_overlay_id]:
             targets_by_ovl[t.target_overlay_id].append(t.target_offset)
+        if t.target_seg is not None and t.target_overlay_id not in seg_by_ovl:
+            seg_by_ovl[t.target_overlay_id] = t.target_seg
 
     min_starts = min_start_by_source or {}
     reports: dict[int, OverlaySolveReport] = {}
@@ -237,6 +390,7 @@ def solve_overlay_file_offsets(
 
     for ovl_id in sorted(targets_by_ovl.keys()):
         targets = sorted(targets_by_ovl[ovl_id])
+        expected_seg = seg_by_ovl.get(ovl_id)
         max_tgt = max(targets)
         total = len(targets)
 
@@ -257,6 +411,11 @@ def solve_overlay_file_offsets(
             for s in range(start_s, limit + 1, step):
                 if (src_name, s) in claimed_starts:
                     continue
+                # If `s` is immediately preceded by an RTLO overlay header with a DIFFERENT runtime segment, skip it!
+                if s >= 16 and blob[s - 16 : s - 12] == b"RTLO" and expected_seg is not None:
+                    rtlo_seg = struct.unpack_from("<H", blob, s - 12)[0]
+                    if rtlo_seg != expected_seg:
+                        continue
                 agreed = 0
                 score_sum = 0.0
                 conflicts: list[dict[str, Any]] = []
@@ -355,8 +514,11 @@ def extract_solved_overlays(
             if explicit_sizes and rep.overlay_id in explicit_sizes:
                 end = min(len(blob), start + explicit_sizes[rep.overlay_id])
             else:
+                # Stop before any RTLO overlay header so we never swallow a subsequent unreferenced overlay
+                rtlo_pos = blob.find(b"RTLO", start + 16, next_start)
+                capped_next = rtlo_pos if rtlo_pos > start else next_start
                 # Trim trailing zero padding at the end of the slice while keeping all functions intact
-                raw_end = min(next_start, start + 0x10000)
+                raw_end = min(capped_next, start + 0x10000)
                 max_ep = max(entries_by_ovl.get(rep.overlay_id, [0]))
                 end = raw_end
                 while end > start + max_ep + 16 and blob[end - 1] == 0:
@@ -380,6 +542,166 @@ def extract_solved_overlays(
             )
     overlays.sort(key=lambda o: o.overlay_id)
     return overlays
+
+
+def _scan_prologues_in_code(code: bytes) -> list[int]:
+    """Scan an overlay code block for all 16-bit function prologues (starting at offset 0 and after ret/retf)."""
+    entries: list[int] = []
+    n = len(code)
+    if n < 3:
+        return entries
+    ok0, _, _ = is_16bit_prologue(code, 0)
+    if ok0:
+        entries.append(0)
+    pos = 1
+    while pos + 3 <= n:
+        ok, _, _ = is_16bit_prologue(code, pos)
+        if ok:
+            # Prefer prologues preceded by a function terminator (ret/retf/nop/0x00) to avoid mid-instruction false hits
+            prev = code[pos - 1]
+            prev3 = code[pos - 3] if pos >= 3 else 0
+            if prev in (0xCB, 0xC3, 0x90, 0x00, 0xCC) or prev3 in (0xCA, 0xC2):
+                if pos not in entries:
+                    entries.append(pos)
+                pos += 3
+                continue
+        pos += 1
+    return sorted(entries)
+
+
+def discover_unreferenced_overlays(
+    source_blobs: dict[str, bytes],
+    known_overlays: list[OverlayDescriptor],
+    *,
+    min_start_by_source: dict[str, int] | None = None,
+    default_runtime_seg: int = 0x6000,
+) -> list[OverlayDescriptor]:
+    """Discover overlays in `.EXE`/`.RTL` files that the thunk table NEVER references.
+
+    Handles both:
+    1. Contiguous RTLink `RTLO` overlay headers (`magic='RTLO', runtime_seg, code_size, reloc_count`)
+       with optional trailing relocation tables (e.g. form-handler blocks after the last thunked overlay).
+    2. Raw uncovered contiguous 16-bit prologue blocks (paragraph-aligned, containing `retf`) after the
+       last known overlay when no explicit header is present.
+    """
+    min_starts = min_start_by_source or {}
+    next_id = max((o.overlay_id for o in known_overlays), default=0) + 1
+
+    # Track covered file byte spans per source file
+    covered_by_src: dict[str, list[tuple[int, int]]] = {}
+    for ovl in known_overlays:
+        if ovl.source_file:
+            covered_by_src.setdefault(ovl.source_file, []).append(
+                (ovl.file_offset, ovl.file_offset + ovl.size)
+            )
+
+    def _is_covered(src: str, start: int, end: int) -> bool:
+        for cs, ce in covered_by_src.get(src, []):
+            if start < ce and end > cs:
+                return True
+        return False
+
+    discovered: list[OverlayDescriptor] = []
+
+    for src_name, blob in source_blobs.items():
+        min_s = min_starts.get(src_name, 0)
+        n = len(blob)
+        if min_s >= n:
+            continue
+
+        # Pass 1: Scan for `RTLO` overlay headers (`<4sHHHH4s`, 16 bytes)
+        pos = min_s
+        while pos + 16 <= n:
+            idx = blob.find(b"RTLO", pos)
+            if idx < 0 or idx + 16 > n:
+                break
+            _magic, runtime_seg, code_size, reloc_count, _resv, _pad = struct.unpack_from(
+                "<4sHHHH4s", blob, idx
+            )
+            code_start = idx + 16
+            code_end = code_start + code_size
+            if 0 < code_size <= 0x10000 and code_end <= n and not _is_covered(src_name, code_start, code_end):
+                code = blob[code_start:code_end]
+                # Check for optional relocation table right after padded or unpadded code
+                padded_end = code_start + ((code_size + 15) // 16) * 16
+                relocs: list[RelocationEntry] = []
+                span_end = padded_end if padded_end <= n else code_end
+                if reloc_count > 0:
+                    if padded_end + 2 + reloc_count * 4 <= n and struct.unpack_from("<H", blob, padded_end)[0] == reloc_count:
+                        relocs = parse_overlay_reloc_table(blob, padded_end)
+                        span_end = padded_end + 2 + reloc_count * 4
+                    elif code_end + 2 + reloc_count * 4 <= n and struct.unpack_from("<H", blob, code_end)[0] == reloc_count:
+                        relocs = parse_overlay_reloc_table(blob, code_end)
+                        span_end = code_end + 2 + reloc_count * 4
+                elif padded_end + 2 <= n and struct.unpack_from("<H", blob, padded_end)[0] == 0:
+                    span_end = padded_end + 2
+
+                entries = _scan_prologues_in_code(code)
+                if not entries:
+                    entries = [0]
+                ovl = OverlayDescriptor(
+                    overlay_id=next_id,
+                    name=f"ovl{next_id}_unreferenced_{Path(src_name).stem}",
+                    pool_id=0,
+                    runtime_segment=runtime_seg if runtime_seg else default_runtime_seg,
+                    file_offset=code_start,
+                    size=len(code),
+                    code=code,
+                    relocations=relocs,
+                    entry_points=entries,
+                    source_file=src_name,
+                    metadata={
+                        "unreferenced_by_thunk_table": True,
+                        "discovery_method": "rtlo_header",
+                        "header_file_offset": f"0x{idx:X}",
+                    },
+                )
+                discovered.append(ovl)
+                covered_by_src.setdefault(src_name, []).append((idx, span_end))
+                next_id += 1
+                pos = max(span_end, idx + 16)
+            else:
+                pos = idx + 4
+
+        # Pass 2: Check trailing uncovered region after last known/discovered overlay for raw prologue blocks
+        all_spans = covered_by_src.get(src_name, [])
+        tail_start = max((ce for _cs, ce in all_spans), default=min_s)
+        tail_start = ((tail_start + 15) // 16) * 16
+        while tail_start + 16 <= n:
+            ok, _sc, _kind = is_16bit_prologue(blob, tail_start)
+            if ok:
+                # Slice until trailing zero padding (>= 16 zero bytes) or EOF
+                blk_end = min(n, tail_start + 0x10000)
+                zero_run = blob.find(b"\x00" * 16, tail_start + 8, blk_end)
+                if zero_run > tail_start:
+                    blk_end = zero_run
+                code = blob[tail_start:blk_end].rstrip(b"\x00")
+                if len(code) >= 8 and (0xCB in code or 0xCA in code):
+                    entries = _scan_prologues_in_code(code)
+                    ovl = OverlayDescriptor(
+                        overlay_id=next_id,
+                        name=f"ovl{next_id}_unreferenced_{Path(src_name).stem}",
+                        pool_id=0,
+                        runtime_segment=default_runtime_seg,
+                        file_offset=tail_start,
+                        size=len(code),
+                        code=code,
+                        relocations=[],
+                        entry_points=entries or [0],
+                        source_file=src_name,
+                        metadata={
+                            "unreferenced_by_thunk_table": True,
+                            "discovery_method": "contiguous_prologue_scan",
+                        },
+                    )
+                    discovered.append(ovl)
+                    covered_by_src.setdefault(src_name, []).append((tail_start, tail_start + len(code)))
+                    next_id += 1
+                    tail_start = ((tail_start + len(code) + 15) // 16) * 16
+                    continue
+            tail_start += 16
+
+    return discovered
 
 
 # ---------------------------------------------------------------------------
@@ -440,12 +762,13 @@ def identify_dump_residents(
     ds: int = 0x2000,
     ss: int = 0x5000,
     dump_path: str = "",
-    min_match_ratio: float = 0.85,
+    min_match_ratio: float = 0.75,
 ) -> DumpMapping:
     """Identify which overlay is resident at each candidate segment in a 1 MiB DOSBox-X memory dump.
 
-    Masks out both per-overlay relocation fixup words and MS x87 patched FPU bytes
-    (`CD 34..3D` on disk vs `9B D8..DF` in RAM) so relocated/patched dumps match file overlays cleanly.
+    Masks out explicit & unannotated segment relocation fixups as well as MS x87 patched FPU bytes
+    (`CD 34..3D` on disk vs `9B/90 D8..DF` in RAM), and records per-overlay match scores for every
+    inspected segment so callers can inspect near-matches and verify forced segments.
     """
     mapping = DumpMapping(
         dump_id=dump_id,
@@ -462,16 +785,27 @@ def identify_dump_residents(
 
         best_ovl: int | None = None
         best_ratio = 0.0
+        seg_scores: dict[int, float] = {}
 
         for ovl in overlays:
-            if not ovl.code or phys + len(ovl.code) > len(dump_bytes):
+            if not ovl.code:
                 continue
-            ram_slice = dump_bytes[phys : phys + len(ovl.code)]
-            ratio = _masked_overlay_similarity(ovl.code, ram_slice, ovl.relocations)
+            # Compare up to the available dump window (trimming trailing zero padding in file image)
+            eff_len = len(ovl.code)
+            while eff_len > 16 and ovl.code[eff_len - 1] == 0:
+                eff_len -= 1
+            avail = min(eff_len, len(dump_bytes) - phys)
+            if avail <= 0:
+                continue
+            ram_slice = dump_bytes[phys : phys + avail]
+            ratio = _masked_overlay_similarity(ovl.code[:avail], ram_slice, ovl.relocations)
+            seg_scores[ovl.overlay_id] = ratio
             if ratio > best_ratio:
                 best_ratio = ratio
                 best_ovl = ovl.overlay_id
 
+        if seg_scores:
+            mapping.per_overlay_scores[seg] = seg_scores
         if best_ovl is not None and best_ratio >= min_match_ratio:
             mapping.resident_overlays[seg] = best_ovl
             mapping.match_scores[seg] = best_ratio
@@ -488,20 +822,41 @@ def _masked_overlay_similarity(
     if n == 0:
         return 0.0
 
-    # Mask relocation fixup 2-byte words (they differ in RAM by load segment)
+    # 1. Mask explicit relocation fixup 2-byte words (they differ in RAM by load segment)
     masked: set[int] = set()
     for r in relocs:
         lin = r.linear_offset()
-        masked.add(lin)
-        masked.add(lin + 1)
+        if 0 <= lin < n:
+            masked.add(lin)
+        if 0 <= lin + 1 < n:
+            masked.add(lin + 1)
 
-    # Also mask unpatched `CD 34..3D` <-> patched `9B D8..DF` x87 emulator 2-byte prefixes
+    # 2. Auto-mask unannotated far-call (`9A off16 seg16`) and far-jump (`EA off16 seg16`) segment fixups
+    #    where opcode + 16-bit offset match between disk and RAM and only the 16-bit segment word was relocated.
+    for i in range(n - 4):
+        if file_code[i] in (0x9A, 0xEA) and file_code[i : i + 3] == ram_code[i : i + 3]:
+            masked.add(i + 3)
+            masked.add(i + 4)
+
+    # 3. Mask runtime-patched MS x87 emulator interrupts (`CD 34..3D` <-> `9B/90 D8..DF`, `CD 3C`, `CD 3D`)
     for i in range(n - 1):
-        if file_code[i] == 0xCD and 0x34 <= file_code[i + 1] <= 0x3D:
-            if ram_code[i] == 0x9B and 0xD8 <= ram_code[i + 1] <= 0xDF:
+        f0, f1 = file_code[i], file_code[i + 1]
+        r0, r1 = ram_code[i], ram_code[i + 1]
+        # Standard INT 34h..3Bh -> FWAIT/NOP + D8..DF
+        if f0 == 0xCD and 0x34 <= f1 <= 0x3B:
+            expected_esc = 0xD8 + (f1 - 0x34)
+            if r0 in (0x9B, 0x90) and r1 == expected_esc:
                 masked.add(i)
                 masked.add(i + 1)
-            elif ram_code[i] == 0x90 and ram_code[i + 1] == 0x9B:
+        # Segment-override x87 INT 3Ch <esc_byte> -> FWAIT/NOP <seg_prefix> <D8..DF>
+        elif f0 == 0xCD and f1 == 0x3C and i + 2 < n:
+            if r0 in (0x9B, 0x90) and r1 in (0x26, 0x2E, 0x36, 0x3E) and 0xD8 <= ram_code[i + 2] <= 0xDF:
+                masked.update((i, i + 1, i + 2))
+            elif r0 in (0x26, 0x2E, 0x36, 0x3E) and 0xD8 <= r1 <= 0xDF:
+                masked.update((i, i + 1))
+        # Standalone FWAIT INT 3Dh -> 9B 90 / 90 9B / 90 90
+        elif f0 == 0xCD and f1 == 0x3D:
+            if (r0, r1) in ((0x9B, 0x90), (0x90, 0x9B), (0x90, 0x90)):
                 masked.add(i)
                 masked.add(i + 1)
 
@@ -510,10 +865,13 @@ def _masked_overlay_similarity(
     for i in range(n):
         if i in masked:
             continue
+        # Ignore shared zero padding (0x00 == 0x00) so empty/zero-padded regions never inflate scores
+        if file_code[i] == 0 and ram_code[i] == 0:
+            continue
         compared += 1
         if file_code[i] == ram_code[i]:
             matched += 1
-    return (matched / compared) if compared else 1.0
+    return (matched / compared) if compared else 0.0
 
 
 # ---------------------------------------------------------------------------

@@ -26,6 +26,8 @@ class FlattenedProgram:
     thunks: list[ThunkEntry]
     thunk_by_flat_addr: dict[int, ThunkEntry]
     thunk_by_resident_offset: dict[int, ThunkEntry]
+    thunk_by_seg_off: dict[tuple[int, int], ThunkEntry] = field(default_factory=dict)
+    thunk_by_phys: dict[int, ThunkEntry] = field(default_factory=dict)
     unresolved_thunks: list[ThunkEntry] = field(default_factory=list)
     symbols_by_flat_addr: dict[int, str] = field(default_factory=dict)
     flat_addr_by_symbol: dict[str, int] = field(default_factory=dict)
@@ -92,9 +94,18 @@ class FlattenedProgram:
                 return cand_flat, None
             return None, None
 
-        # Far call: check resident segment (including thunk table) first
-        if target_segment == self.resident_region.runtime_segment:
-            cand_flat = self.resident_region.flat_base + (target_offset & 0xFFFF)
+        # Far call: check thunk table by (segment, offset) or physical address first (covers thunk tables outside entry CS!)
+        t_off = target_offset & 0xFFFF
+        t_seg = target_segment & 0xFFFF
+        thunk = self.thunk_by_seg_off.get((t_seg, t_off))
+        if thunk is None:
+            thunk = self.thunk_by_phys.get((t_seg << 4) + t_off)
+        if thunk is not None:
+            return thunk.resolved_flat_addr, thunk
+
+        # Far call: check resident segment next
+        if t_seg == self.resident_region.runtime_segment:
+            cand_flat = self.resident_region.flat_base + t_off
             if cand_flat in self.thunk_by_flat_addr:
                 thunk = self.thunk_by_flat_addr[cand_flat]
                 return thunk.resolved_flat_addr, thunk
@@ -185,10 +196,11 @@ def flatten_program(image: BinaryImage) -> FlattenedProgram:
 
     thunk_by_flat: dict[int, ThunkEntry] = {}
     thunk_by_res_off: dict[int, ThunkEntry] = {}
+    thunk_by_seg_off: dict[tuple[int, int], ThunkEntry] = {}
+    thunk_by_phys: dict[int, ThunkEntry] = {}
     unresolved: list[ThunkEntry] = []
 
     for thunk in image.thunks:
-        res_flat = resident_region.flat_base + thunk.resident_offset
         ovl_reg = overlay_regions.get(thunk.target_overlay_id)
         if ovl_reg is not None and 0 <= thunk.target_offset < ovl_reg.size:
             thunk.resolved_flat_addr = ovl_reg.flat_base + thunk.target_offset
@@ -197,8 +209,12 @@ def flatten_program(image: BinaryImage) -> FlattenedProgram:
         else:
             thunk.resolved_flat_addr = None
             unresolved.append(thunk)
-        thunk_by_flat[res_flat] = thunk
-        thunk_by_res_off[thunk.resident_offset] = thunk
+        thunk_by_seg_off[(thunk.resident_segment & 0xFFFF, thunk.resident_offset & 0xFFFF)] = thunk
+        thunk_by_phys[((thunk.resident_segment & 0xFFFF) << 4) + (thunk.resident_offset & 0xFFFF)] = thunk
+        if thunk.resident_segment == resident_region.runtime_segment:
+            res_flat = resident_region.flat_base + thunk.resident_offset
+            thunk_by_flat[res_flat] = thunk
+            thunk_by_res_off[thunk.resident_offset] = thunk
 
     # Resolve any optional symbols provided in metadata/manifest
     symbols_by_flat: dict[int, str] = {}
@@ -233,6 +249,8 @@ def flatten_program(image: BinaryImage) -> FlattenedProgram:
         thunks=list(image.thunks),
         thunk_by_flat_addr=thunk_by_flat,
         thunk_by_resident_offset=thunk_by_res_off,
+        thunk_by_seg_off=thunk_by_seg_off,
+        thunk_by_phys=thunk_by_phys,
         unresolved_thunks=unresolved,
         symbols_by_flat_addr=symbols_by_flat,
         flat_addr_by_symbol=flat_by_symbol,

@@ -127,6 +127,7 @@ class DumpMapping:
     ss: int
     resident_overlays: dict[int, int] = field(default_factory=dict)  # runtime_seg -> overlay_id
     match_scores: dict[int, float] = field(default_factory=dict)     # runtime_seg -> score
+    per_overlay_scores: dict[int, dict[int, float]] = field(default_factory=dict)  # runtime_seg -> {ovl_id: score}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +138,10 @@ class DumpMapping:
             "ss": f"0x{self.ss:04X}",
             "resident_overlays": {f"0x{s:04X}": ovl for s, ovl in self.resident_overlays.items()},
             "match_scores": {f"0x{s:04X}": round(sc, 4) for s, sc in self.match_scores.items()},
+            "per_overlay_scores": {
+                f"0x{s:04X}": {str(oid): round(sc, 4) for oid, sc in sorted(om.items())}
+                for s, om in self.per_overlay_scores.items()
+            },
         }
 
 
