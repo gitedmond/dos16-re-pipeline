@@ -24,6 +24,7 @@ from dos16re.decompile.ir import (
     RegPair,
     ReturnStmt,
     Stmt,
+    SwitchJump,
     UnaryOp,
     Var,
 )
@@ -121,14 +122,48 @@ def lift_function(
         bp_local_map[lv.bp_offset] = (lv.name, lv.size, lv.type_hint)
 
     # Detect 4-byte REAL4 parameters if function calls PAS_R4_* or reads consecutive [bp+off] / [bp+off+2]
-    # Also identify block leaders
     func_start = func_insns[0].flat_addr
     func_end = func_insns[-1].flat_addr + func_insns[-1].size
+
+    # Discover compiler jump-table switches (`jmp word ptr [bx+table]`, `mov bx, [bx+table]; jmp bx`, etc.)
+    jump_tables = _discover_jump_tables(
+        func_insns,
+        reg.data,
+        reg.flat_base,
+        program.data_region.data,
+        func_start,
+        func_end,
+    )
+
+    # Filter out inline CS jump-table data bytes from the instruction stream so they do not form bogus blocks
+    if jump_tables:
+        table_ranges: list[tuple[int, int]] = []
+        for jt in jump_tables.values():
+            if jt["table_seg"] == "cs" and jt["table_addr"] is not None:
+                t_start = reg.flat_base + jt["table_addr"]
+                t_end = t_start + len(jt["cases"]) * 2
+                table_ranges.append((t_start, t_end))
+        if table_ranges:
+            func_insns = [
+                ins for ins in func_insns
+                if not any(ts <= ins.flat_addr < te for ts, te in table_ranges)
+            ]
+
     leaders: set[int] = {func_start}
 
     for idx, ins in enumerate(func_insns):
         m = ins.mnemonic
-        if m == "jmp" or m in _JCC_COND_MAP or m == "loop":
+        if ins.flat_addr in jump_tables:
+            jt = jump_tables[ins.flat_addr]
+            for _cv, tgt_flat in jt["cases"]:
+                if func_start <= tgt_flat < func_end:
+                    leaders.add(tgt_flat)
+            def_tgt = jt.get("default_target")
+            if def_tgt is not None and func_start <= def_tgt < func_end:
+                leaders.add(def_tgt)
+            if idx + 1 < len(func_insns):
+                leaders.add(func_insns[idx + 1].flat_addr)
+        elif m == "jmp" or m in _JCC_COND_MAP or m == "loop":
             tgt_off = _try_int(ins.op_str)
             if tgt_off is not None:
                 tgt_flat = reg.flat_base + tgt_off
@@ -158,6 +193,18 @@ def lift_function(
         ordered_addrs=[a for a in sorted_leaders if a in raw_blocks],
         param_names=[(p.name, p.type_hint) for p in func.params],
     )
+    if jump_tables:
+        ir_func.extra_metadata["jump_tables"] = [
+            {
+                "jmp_flat_addr": f"0x{jaddr:08X}",
+                "table_seg": jt["table_seg"],
+                "table_offset": f"0x{jt['table_addr']:04X}" if jt["table_addr"] is not None else None,
+                "case_count": len(jt["cases"]),
+                "base_value": jt["base_value"],
+                "default_target": f"0x{jt['default_target']:08X}" if jt["default_target"] is not None else None,
+            }
+            for jaddr, jt in sorted(jump_tables.items())
+        ]
     for lv in func.locals:
         ir_func.used_locals[lv.name] = lv.type_hint
 
@@ -457,8 +504,39 @@ def lift_function(
                 i += 1
                 continue
 
-            # Unconditional JMP
+            # Unconditional JMP (direct or recovered jump-table indirect switch)
             if m == "jmp":
+                if ins.flat_addr in jump_tables:
+                    jt = jump_tables[ins.flat_addr]
+                    sel_op = jt.get("selector_operand")
+                    if sel_op:
+                        sel_expr, _ = _lift_operand(sel_op, ins, static_link_reg)
+                    else:
+                        idx_reg = jt.get("index_reg", "bx")
+                        ir_func.used_regs.add(idx_reg)
+                        sel_expr = Var(idx_reg, size=2)
+                    valid_cases = [(cv, tf) for cv, tf in jt["cases"] if tf in raw_blocks]
+                    def_tgt = jt.get("default_target")
+                    if def_tgt not in raw_blocks:
+                        def_tgt = None
+                    bb.stmts.append(
+                        SwitchJump(
+                            expr=sel_expr,
+                            cases=valid_cases,
+                            default_target=def_tgt,
+                            table_addr=jt["table_addr"],
+                            table_seg=jt["table_seg"],
+                        )
+                    )
+                    seen_succs: set[int] = set()
+                    for _cv, tf in valid_cases:
+                        if tf not in seen_succs:
+                            seen_succs.add(tf)
+                            bb.succs.append(tf)
+                    if def_tgt is not None and def_tgt not in seen_succs:
+                        bb.succs.append(def_tgt)
+                    i += 1
+                    continue
                 tgt_off = _try_int(ops[0]) if ops else None
                 if tgt_off is not None:
                     tgt_flat = reg.flat_base + tgt_off
@@ -838,3 +916,173 @@ def _group_typed_args(
             result.append(popped[idx][0])
             idx += 1
     return result
+
+
+def _parse_table_mem_operand(op_str: str) -> tuple[str | None, str, int] | None:
+    """Parse an indexed jump-table memory operand like `word ptr cs:[bx + 0x120]` -> (seg_or_None, idx_reg, disp)."""
+    m = _MEM_RE.fullmatch(op_str.strip())
+    if not m:
+        return None
+    seg = m.group(2).lower() if m.group(2) else None
+    inner = m.group(3).strip().lower()
+    # Match `reg + disp` or `disp + reg`
+    parts = [p.strip() for p in re.split(r"\+", inner) if p.strip()]
+    if len(parts) != 2:
+        return None
+    reg_name: str | None = None
+    disp: int | None = None
+    for part in parts:
+        if part in ("bx", "si", "di"):
+            reg_name = part
+        else:
+            v = _try_int(part)
+            if v is not None:
+                disp = v
+    if reg_name is None or disp is None:
+        return None
+    return seg, reg_name, disp & 0xFFFF
+
+
+def _discover_jump_tables(
+    func_insns: list[DisasmInsn],
+    code_bytes: bytes,
+    region_flat_base: int,
+    data_bytes: bytes,
+    func_start: int,
+    func_end: int,
+) -> dict[int, dict[str, Any]]:
+    """Recover arbitrary compiler jump-table switch blocks (`jmp [reg+table]` or `mov reg, [reg+table]; jmp reg`)."""
+    found: dict[int, dict[str, Any]] = {}
+    max_entries = 64
+
+    for idx, ins in enumerate(func_insns):
+        if ins.mnemonic != "jmp":
+            continue
+        op_s = ins.op_str.strip()
+        if _try_int(op_s) is not None:
+            continue  # Direct jump
+
+        parsed = _parse_table_mem_operand(op_s)
+        scan_back_from = idx - 1
+
+        # Also support two-instruction indirect pattern: `mov bx, word ptr cs:[bx + table]; jmp bx`
+        if parsed is None and op_s.lower() in ("ax", "bx", "cx", "dx", "si", "di") and idx > 0:
+            prev = func_insns[idx - 1]
+            if prev.mnemonic == "mov":
+                p_ops = _split_ops(prev.op_str)
+                if len(p_ops) == 2 and p_ops[0].lower() == op_s.lower():
+                    parsed = _parse_table_mem_operand(p_ops[1])
+                    scan_back_from = idx - 2
+
+        if parsed is None:
+            continue
+
+        explicit_seg, idx_reg, table_off = parsed
+
+        # Walk backward (up to 12 instructions) to recover selector, base offset, and bounds check
+        tracked_reg = idx_reg
+        selector_op: str | None = None
+        base_val = 0
+        case_count: int | None = None
+        default_flat: int | None = None
+        pending_jcc: tuple[str, int] | None = None  # (mnemonic, target_flat)
+
+        lo_bound = max(0, scan_back_from - 12)
+        for j in range(scan_back_from, lo_bound - 1, -1):
+            p = func_insns[j]
+            pm = p.mnemonic
+            pops = _split_ops(p.op_str)
+
+            # Index scaling: `shl bx, 1` or `add bx, bx`
+            if pm in ("shl", "sal") and len(pops) == 2 and pops[0].lower() == tracked_reg:
+                continue
+            if pm == "add" and len(pops) == 2 and pops[0].lower() == tracked_reg and pops[1].lower() == tracked_reg:
+                continue
+
+            # Register copy: `mov bx, ax` or `mov ax, [bp+6]`
+            if pm == "mov" and len(pops) == 2 and pops[0].lower() == tracked_reg:
+                src = pops[1].strip()
+                if src.lower() in _REGS_16:
+                    tracked_reg = src.lower()
+                else:
+                    selector_op = src
+                    break
+                continue
+
+            # Base offset normalization: `sub ax, 1` (or `dec ax`) before bounds check
+            if pm == "sub" and len(pops) == 2 and pops[0].lower() == tracked_reg:
+                imm = _try_int(pops[1])
+                if imm is not None:
+                    base_val += imm
+                continue
+            if pm == "dec" and len(pops) == 1 and pops[0].lower() == tracked_reg:
+                base_val += 1
+                continue
+
+            # Bounds check jump (`ja default`, `jae default`, `jg default`, `jge default`)
+            if pm in ("ja", "jnbe", "jae", "jnb", "jnc", "jg", "jnle", "jge", "jnl") and len(pops) == 1:
+                tgt_off = _try_int(pops[0])
+                if tgt_off is not None and pending_jcc is None:
+                    pending_jcc = (pm, region_flat_base + tgt_off)
+                continue
+
+            # Bounds comparison (`cmp ax, N`)
+            if pm == "cmp" and len(pops) == 2 and pops[0].lower() == tracked_reg and pending_jcc is not None:
+                imm = _try_int(pops[1])
+                if imm is not None and 0 <= imm < max_entries:
+                    jcc_m, def_tgt = pending_jcc
+                    if jcc_m in ("ja", "jnbe", "jg", "jnle"):
+                        case_count = imm + 1
+                    else:
+                        case_count = imm
+                    default_flat = def_tgt
+                    pending_jcc = None
+                continue
+
+        # Decide which segment holds the 16-bit target offset table (CS vs DS)
+        def _read_table(buf: bytes, off: int, count: int | None) -> list[tuple[int, int]]:
+            out: list[tuple[int, int]] = []
+            limit = count if count is not None else max_entries
+            for k in range(limit):
+                pos = off + k * 2
+                if pos + 2 > len(buf):
+                    break
+                tgt_off = struct.unpack_from("<H", buf, pos)[0]
+                tgt_flat = region_flat_base + tgt_off
+                if not (func_start <= tgt_flat < func_end):
+                    if count is None:
+                        break
+                    # Bounds-checked table had an out-of-function entry -> invalid table
+                    return []
+                out.append((base_val + k, tgt_flat))
+            return out
+
+        table_seg = explicit_seg or "cs"
+        cases: list[tuple[int, int]] = []
+        if explicit_seg == "ds":
+            cases = _read_table(data_bytes, table_off, case_count)
+            table_seg = "ds"
+        else:
+            cases = _read_table(code_bytes, table_off, case_count)
+            table_seg = "cs"
+            if len(cases) < 2 and explicit_seg is None:
+                ds_cases = _read_table(data_bytes, table_off, case_count)
+                if len(ds_cases) >= 2:
+                    cases = ds_cases
+                    table_seg = "ds"
+
+        if len(cases) < 2:
+            continue
+
+        found[ins.flat_addr] = {
+            "table_seg": table_seg,
+            "table_addr": table_off,
+            "index_reg": idx_reg,
+            "selector_operand": selector_op or tracked_reg,
+            "base_value": base_val,
+            "cases": cases,
+            "default_target": default_flat,
+        }
+
+    return found
+

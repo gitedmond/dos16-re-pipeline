@@ -16,6 +16,7 @@ from dos16re.decompile.ir import (
     RegPair,
     ReturnStmt,
     Stmt,
+    SwitchJump,
     UnaryOp,
     Var,
 )
@@ -144,6 +145,14 @@ def _fold_stmt(stmt: Stmt, idioms_out: list[dict[str, str]] | None = None) -> St
         return CallStmt(ce if isinstance(ce, CallExpr) else stmt.call, stmt.comment)
     if isinstance(stmt, CondJump):
         return CondJump(_fold_expr(stmt.cond, idioms_out), stmt.true_target, stmt.false_target)
+    if isinstance(stmt, SwitchJump):
+        return SwitchJump(
+            expr=_fold_expr(stmt.expr, idioms_out),
+            cases=list(stmt.cases),
+            default_target=stmt.default_target,
+            table_addr=stmt.table_addr,
+            table_seg=stmt.table_seg,
+        )
     if isinstance(stmt, ReturnStmt):
         return ReturnStmt(_fold_expr(stmt.value, idioms_out) if stmt.value is not None else None)
     return stmt

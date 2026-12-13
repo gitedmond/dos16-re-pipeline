@@ -13,6 +13,7 @@ from dos16re.decompile.ir import (
     IRFunction,
     Jump,
     Stmt,
+    SwitchJump,
     UnaryOp,
 )
 
@@ -124,7 +125,7 @@ def structure_cfg(ir_func: IRFunction) -> StructNode:
         return [
             StmtNode(st)
             for st in bb.stmts
-            if not isinstance(st, (CondJump, Jump))
+            if not isinstance(st, (CondJump, Jump, SwitchJump))
         ]
 
     def _emit_arm(arm_addr: int, arm_stop: set[int], outer_stop: set[int], *, loop_exit: int | None, loop_header: int | None) -> StructNode:
@@ -227,7 +228,16 @@ def structure_cfg(ir_func: IRFunction) -> StructNode:
                     cur = exit_addr
                     continue
 
-            # 3. Check for multi-way switch cascade (`cmp x, c1; je L1; cmp x, c2; je L2; ...`)
+            # 3a. Check for recovered jump-table switch (either bounds-check -> SwitchJump or direct SwitchJump)
+            jt_res = _try_structure_jump_table_switch(cur, blocks, stop_at, visited, _emit_region)
+            if jt_res is not None:
+                prefix_stmts, sw_node, merge_addr = jt_res
+                seq.extend(prefix_stmts)
+                seq.append(sw_node)
+                cur = merge_addr
+                continue
+
+            # 3b. Check for multi-way switch cascade (`cmp x, c1; je L1; cmp x, c2; je L2; ...`)
             sw_res = _try_structure_switch(cur, blocks, stop_at, visited, _emit_region)
             if sw_res is not None:
                 prefix_stmts, sw_node, merge_addr = sw_res
@@ -478,3 +488,85 @@ def _try_structure_switch(
         def_body = emit_region_fn(default_block, case_stop)
 
     return prefix_nodes, SwitchNode(expr=switch_expr, cases=cases, default_body=def_body), merge_addr
+
+
+def _try_structure_jump_table_switch(
+    start: int,
+    blocks: dict[int, BasicBlock],
+    stop_at: set[int],
+    visited: set[int],
+    emit_region_fn,
+) -> tuple[list[StructNode], SwitchNode, int | None] | None:
+    """Structure a SwitchJump (or bounds-check CondJump -> SwitchJump) into a SwitchNode."""
+    if start not in blocks or start in visited or start in stop_at:
+        return None
+    bb = blocks[start]
+    if not bb.stmts:
+        return None
+
+    sw_bb_addr: int | None = None
+    sw_jump: SwitchJump | None = None
+    default_block: int | None = None
+    prefix_blocks: list[int] = [start]
+
+    last = bb.stmts[-1]
+    if isinstance(last, SwitchJump):
+        sw_bb_addr = start
+        sw_jump = last
+        default_block = last.default_target
+    elif isinstance(last, CondJump):
+        # Pattern: Block A checks `sel > max -> default`, falls through to Block B ending in SwitchJump
+        ft = last.false_target
+        if (
+            ft in blocks
+            and ft not in visited
+            and ft not in stop_at
+            and blocks[ft].stmts
+            and isinstance(blocks[ft].stmts[-1], SwitchJump)
+        ):
+            cand_sw = blocks[ft].stmts[-1]
+            if cand_sw.default_target is None or cand_sw.default_target == last.true_target:
+                sw_bb_addr = ft
+                sw_jump = cand_sw
+                default_block = last.true_target
+                prefix_blocks.append(ft)
+
+    if sw_jump is None or sw_bb_addr is None or not sw_jump.cases:
+        return None
+
+    # Keep only non-dispatch setup statements from the entry block (skip index-scaling scratch ops in dispatch block)
+    prefix_nodes = [
+        StmtNode(s)
+        for s in blocks[start].stmts
+        if not isinstance(s, (CondJump, Jump, SwitchJump))
+    ]
+
+    for pb in prefix_blocks:
+        visited.add(pb)
+
+    # Determine common merge target across case targets (and default)
+    all_targets = [tgt for _val, tgt in sw_jump.cases]
+    if default_block is not None:
+        all_targets.append(default_block)
+    exit_candidates: set[int] = set()
+    for t in all_targets:
+        if t in blocks and blocks[t].succs:
+            for s in blocks[t].succs:
+                exit_candidates.add(s)
+    merge_addr = next(iter(exit_candidates)) if len(exit_candidates) == 1 else None
+
+    case_stop = stop_at | ({merge_addr} if merge_addr is not None else set())
+    cases: list[SwitchCase] = []
+    # Emit each case target; if multiple case values share one target, emit each cleanly
+    target_bodies: dict[int, StructNode] = {}
+    for val, tgt in sw_jump.cases:
+        if tgt not in target_bodies:
+            target_bodies[tgt] = emit_region_fn(tgt, case_stop)
+        cases.append(SwitchCase(value=val, body=target_bodies[tgt]))
+
+    def_body = None
+    if default_block is not None and default_block != merge_addr and default_block not in stop_at:
+        def_body = emit_region_fn(default_block, case_stop)
+
+    return prefix_nodes, SwitchNode(expr=sw_jump.expr, cases=cases, default_body=def_body), merge_addr
+

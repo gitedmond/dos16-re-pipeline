@@ -111,6 +111,15 @@ class Jump(Stmt):
 
 
 @dataclass
+class SwitchJump(Stmt):
+    expr: Expr
+    cases: list[tuple[int, int]]  # (case_value, target_flat_addr)
+    default_target: int | None = None
+    table_addr: int | None = None
+    table_seg: str = "cs"
+
+
+@dataclass
 class ReturnStmt(Stmt):
     value: Expr | None = None
 
