@@ -19,6 +19,7 @@ from dos16re.decompile.ir import (
     Var,
 )
 from dos16re.decompile.structuring import (
+    BreakNode,
     DoWhileNode,
     GotoNode,
     IfNode,
@@ -160,7 +161,9 @@ def _format_expr_c(expr: Expr) -> str:
             cmp_op = expr.op[1:]
             return f"((uint16_t)({l}) {cmp_op} (uint16_t)({r}))"
         if expr.op == ">>" and not expr.signed:
-            return f"((uint16_t)({l}) >> ({r}))"
+            is_u32 = (isinstance(expr.left, Var) and (expr.left.size == 4 or expr.left.name == "dx_ax"))
+            cast = "uint32_t" if is_u32 else "uint16_t"
+            return f"(({cast})({l}) >> ({r}))"
         if expr.op in ("<", "<=", ">", ">=") and expr.signed:
             return f"((int16_t)({l}) {expr.op} (int16_t)({r}))"
         return f"({l} {expr.op} {r})"
@@ -262,6 +265,10 @@ def _emit_struct_c(node: StructNode, indent: int) -> list[str]:
 
     if isinstance(node, GotoNode):
         lines.append(f"{pad}goto L_{node.target:08X};")
+        return lines
+
+    if isinstance(node, BreakNode):
+        lines.append(f"{pad}break;")
         return lines
 
     return lines

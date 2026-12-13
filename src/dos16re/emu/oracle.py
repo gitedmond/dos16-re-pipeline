@@ -15,6 +15,7 @@ from unicorn import (
     UC_HOOK_INTR,
     UC_HOOK_MEM_READ,
     UC_HOOK_MEM_WRITE,
+    UC_MEM_WRITE,
     UC_MODE_16,
     UC_PROT_ALL,
     Uc,
@@ -135,12 +136,18 @@ class Dos16Oracle:
         insn_count = [0]
         last_pc_info: list[tuple[int | None, int, int, str, str]] = [(None, 0, 0, "", "")]
 
+        max_ovl_size = max((r.size for r in self.program.overlay_regions.values()), default=0)
+
         def _load_overlay(ovl_id: int) -> int:
             ovl_region = self.program.overlay_regions.get(ovl_id)
             if ovl_region is None:
                 raise RuntimeError(f"RTLink requested unknown overlay_id={ovl_id}")
             phys = ovl_region.runtime_segment << 4
-            uc.mem_write(phys, ovl_region.data)
+            # Zero out any leftover tail from a larger previous overlay, write new code, and flush TCG JIT cache!
+            clear_len = max(max_ovl_size, ovl_region.size, 0x100)
+            padded = ovl_region.data.ljust(clear_len, b"\x00")
+            uc.mem_write(phys, padded)
+            uc.ctl_remove_cache(phys, phys + clear_len)
             active_overlay_id[0] = ovl_id
             overlays_loaded.append(ovl_id)
             return ovl_region.runtime_segment
@@ -432,11 +439,14 @@ class Dos16Oracle:
                 seg_val = u.reg_read(
                     {"ds": UC_X86_REG_DS, "es": UC_X86_REG_ES, "ss": UC_X86_REG_SS, "cs": UC_X86_REG_CS}[seg_reg]
                 ) & 0xFFFF
+                # Skip stack-frame accesses when instruction is addressing DS/ES data
+                if seg_reg != "ss" and (_STACK_SEG << 4) <= address < ((_STACK_SEG << 4) + 0x10000):
+                    return
                 base_val = u.reg_read(
                     {"di": UC_X86_REG_DI, "si": UC_X86_REG_SI, "bx": UC_X86_REG_BX}[base_reg]
                 ) & 0xFFFF
                 eff_off = (address - (seg_val << 4)) & 0xFFFF
-                kind = "write" if access == UC_HOOK_MEM_WRITE else "read"
+                kind = "write" if access == UC_MEM_WRITE else "read"
                 if kind == "read":
                     try:
                         val = int.from_bytes(bytes(u.mem_read(address, size)), "little")

@@ -12,7 +12,7 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM
 from dos16re.flatten.flattener import FlattenedProgram
 from dos16re.models import FlatRegion, XRef
 
-_FAR_PTR_RE = re.compile(r"^(?:0x)?([0-9a-fA-F]+)\s*:\s*(?:0x)?([0-9a-fA-F]+)$")
+_FAR_PTR_RE = re.compile(r"^(?:0x)?([0-9a-fA-F]+)\s*(?::|,)\s*(?:0x)?([0-9a-fA-F]+)$")
 _INDIRECT_RE = re.compile(
     r"(?:(ds|es|ss|cs):)?\[(di|si|bx)(?:\s*([+-])\s*(0x[0-9a-fA-F]+|\d+))?\]",
     re.IGNORECASE,
@@ -108,7 +108,7 @@ class XRefDatabase:
         }
 
 
-def discover_strings(data_region: FlatRegion, min_len: int = 3) -> dict[int, DiscoveredString]:
+def discover_strings(data_region: FlatRegion, min_len: int = 2) -> dict[int, DiscoveredString]:
     """Scan data segment for Pascal length-prefixed LSTRINGs and C null-terminated strings."""
     buf = data_region.data
     found: dict[int, DiscoveredString] = {}
@@ -116,13 +116,16 @@ def discover_strings(data_region: FlatRegion, min_len: int = 3) -> dict[int, Dis
     pos = 0
 
     while pos < n:
-        # Check Pascal 1-byte length-prefixed LSTRING
+        # Check Pascal 1-byte length-prefixed LSTRING (length >= 2 if surrounded by NULs, else >= 3)
         length = buf[pos]
         if min_len <= length <= 128 and pos + 1 + length <= n:
             payload = buf[pos + 1 : pos + 1 + length]
             if all(0x20 <= b <= 0x7E for b in payload):
-                # Avoid splitting a longer C string in half unless preceded by NUL/boundary
-                if pos == 0 or buf[pos - 1] < 0x20 or buf[pos - 1] > 0x7E:
+                prev_ok = pos == 0 or buf[pos - 1] == 0
+                next_ok = (pos + 1 + length == n) or buf[pos + 1 + length] == 0
+                if (length >= 3 and (pos == 0 or buf[pos - 1] < 0x20 or buf[pos - 1] > 0x7E)) or (
+                    length == 2 and prev_ok and next_ok and all(chr(b).isalpha() for b in payload)
+                ):
                     faddr = data_region.flat_base + pos
                     found[faddr] = DiscoveredString(
                         flat_addr=faddr,

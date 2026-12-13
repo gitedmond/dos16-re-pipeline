@@ -539,8 +539,8 @@ def lift_function(
                 i += 1
                 continue
 
-            # CWD / CBW
-            if m == "cwd":
+            # CWD / CDQ / CBW
+            if m in ("cwd", "cdq"):
                 ir_func.used_regs.update({"ax", "dx"})
                 bb.stmts.append(Assign("dx", BinOp(">>", Var("ax", 2), Const(15, 2), signed=True), size=2))
                 i += 1

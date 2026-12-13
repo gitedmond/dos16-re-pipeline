@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "source_name": "LEGACY_RATING.EXE",
+  "load_segment": "0x1000",
+  "data_segment": "0x2000",
+  "entry_point": {
+    "segment": "0x1000",
+    "offset": "0x00B2"
+  },
+  "resident_bin": "resident.bin",
+  "data_bin": "data.bin",
+  "thunk_region": {
+    "start": "0x0000",
+    "end": "0x0040"
+  },
+  "overlays": [
+    {
+      "overlay_id": 1,
+      "name": "ovl1_rating_core",
+      "pool_id": 0,
+      "runtime_segment": "0x3000",
+      "bin": "ovl1.bin",
+      "entry_points": [
+        "0x0000",
+        "0x002F",
+        "0x0053",
+        "0x008D"
+      ]
+    },
+    {
+      "overlay_id": 2,
+      "name": "ovl2_pascal_rules",
+      "pool_id": 0,
+      "runtime_segment": "0x3000",
+      "bin": "ovl2.bin",
+      "entry_points": [
+        "0x0000",
+        "0x002C",
+        "0x005C",
+        "0x008E",
+        "0x00AC"
+      ]
+    },
+    {
+      "overlay_id": 3,
+      "name": "ovl3_quote_orchestrator",
+      "pool_id": 0,
+      "runtime_segment": "0x3000",
+      "bin": "ovl3.bin",
+      "entry_points": [
+        "0x0000",
+        "0x0035",
+        "0x005C"
+      ]
+    }
+  ],
+  "symbols": {
+    "resident_quote_pipeline": {
+      "kind": "code",
+      "overlay_id": null,
+      "offset": "0x00B2"
+    },
+    "ovl1_calc_base_rate": {
+      "kind": "code",
+      "overlay_id": 1,
+      "offset": "0x0000"
+    },
+    "ovl1_calc_experience_mod": {
+      "kind": "code",
+      "overlay_id": 1,
+      "offset": "0x002F"
+    },
+    "ovl1_sum_schedule_loop": {
+      "kind": "code",
+      "overlay_id": 1,
+      "offset": "0x0053"
+    },
+    "ovl1_dispatch_state_factor": {
+      "kind": "code",
+      "overlay_id": 1,
+      "offset": "0x008D"
+    },
+    "ovl2_apply_real4_surcharge": {
+      "kind": "code",
+      "overlay_id": 2,
+      "offset": "0x0000"
+    },
+    "ovl2_check_exp_rating_flag": {
+      "kind": "code",
+      "overlay_id": 2,
+      "offset": "0x002C"
+    },
+    "ovl2_check_state_lstring": {
+      "kind": "code",
+      "overlay_id": 2,
+      "offset": "0x005C"
+    },
+    "ovl2_nested_adjust_outer": {
+      "kind": "code",
+      "overlay_id": 2,
+      "offset": "0x008E"
+    },
+    "ovl2_nested_adjust_inner": {
+      "kind": "code",
+      "overlay_id": 2,
+      "offset": "0x00AC"
+    },
+    "ovl3_cross_overlay_quote": {
+      "kind": "code",
+      "overlay_id": 3,
+      "offset": "0x0000"
+    },
+    "ovl3_clamp_and_deductible": {
+      "kind": "code",
+      "overlay_id": 3,
+      "offset": "0x0035"
+    },
+    "ovl3_multi_tier_loop": {
+      "kind": "code",
+      "overlay_id": 3,
+      "offset": "0x005C"
+    },
+    "PolicyRec_territory_code": {
+      "kind": "data",
+      "offset": "0x0104",
+      "struct": "PolicyRec",
+      "field": "territory_code"
+    },
+    "PolicyRec_base_premium": {
+      "kind": "data",
+      "offset": "0x0108",
+      "struct": "PolicyRec",
+      "field": "base_premium"
+    },
+    "PolicyRec_exp_rating_flag": {
+      "kind": "data",
+      "offset": "0x0120",
+      "struct": "PolicyRec",
+      "field": "exp_rating_flag"
+    }
+  },
+  "trace_file": "trace.json"
+}
