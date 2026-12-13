@@ -74,10 +74,11 @@ def verify_function_differential(
     mismatches: list[dict[str, Any]] = []
 
     for idx, vec in enumerate(vectors):
-        # 1. Execute real 16-bit machine code on Unicorn (with live RTLink overlay swapping!)
+        # 1. Execute real 16-bit machine code on Unicorn (Pascal pushes left-to-right; cdecl pushes right-to-left)
+        emu_args = list(reversed(vec.args)) if info.calling_convention == "cdecl" else vec.args
         emu_res = oracle.call_function(
             target_flat_addr,
-            args=vec.args,
+            args=emu_args,
             is_far=info.is_far,
             initial_regs=vec.initial_regs,
             data_overrides=vec.data_overrides,

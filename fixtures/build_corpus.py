@@ -682,7 +682,16 @@ def build_corpus(out_dir: str | Path) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    info = build_corpus(Path(__file__).parent / "generated")
-    print("Built 16-bit DOS + RTLink + MS Pascal corpus:")
+    base = Path(__file__).parent / "generated"
+    info = build_corpus(base)
+    from fixtures.build_other_targets import build_other_targets
+    from fixtures.build_real_rtlink import build_real_rtlink_corpus
+
+    rtlink_info = build_real_rtlink_corpus(base / "real_rtlink")
+    other_info = build_other_targets(base / "other_targets")
+    print("Built all synthetic 16-bit DOS corpora:")
     for k in ("exe_path", "packed_exe_path", "manifest_path"):
-        print(f"  {k}: {info[k]}")
+        print(f"  [mslink/int3f] {k}: {info[k]}")
+    print(f"  [real_rtlink]  manifest: {rtlink_info['manifest_path']}")
+    for k, v in other_info.items():
+        print(f"  [other_target] {k}: {v}")

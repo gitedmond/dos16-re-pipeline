@@ -360,6 +360,11 @@ def lift_function(
                 i += 1
                 continue
 
+            # Skip MS C `cdecl` caller stack cleanup (`add sp, imm`)
+            if m == "add" and len(ops) == 2 and ops[0].lower() == "sp":
+                i += 1
+                continue
+
             # Calls (near, far, thunk-resolved, inline INT 3Fh)
             if m in ("call", "lcall", "int3f_call"):
                 tgt = ins.resolved_target
@@ -793,6 +798,9 @@ def _pop_pascal_call_args(
     if callee_info is not None and callee_info.params:
         needed_bytes = sum(p.size for p in callee_info.params)
         popped = _pop_n_bytes(arg_stack, needed_bytes)
+        if callee_info.calling_convention == "cdecl":
+            # cdecl pushes right-to-left, so reverse back to left-to-right source argument order
+            return [e for e, _ in reversed(popped)]
         return [e for e, _ in popped]
 
     return []

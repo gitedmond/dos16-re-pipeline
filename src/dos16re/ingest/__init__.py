@@ -5,6 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from dos16re.ingest.borland import (
+    BORLAND_FBOV_MAGIC,
+    build_borland_ovr,
+    build_vroomm_stub,
+    parse_borland_ovr,
+    scan_vroomm_thunks,
+)
 from dos16re.ingest.dump_loader import (
     import_dosbox_x_log,
     load_live_dump,
@@ -32,6 +39,7 @@ from dos16re.ingest.rtlink import (
     scan_thunk_table,
     solve_overlay_file_offsets,
 )
+from dos16re.ingest.target_detect import TargetDetection, detect_target_family
 from dos16re.models import BinaryImage, SegAddr, TraceEvent
 
 
@@ -66,27 +74,42 @@ def load_target(
     raw_image = raw[header.header_size : header.image_end_offset]
     relocated_image = apply_relocations(raw_image, relocs, load_segment)
 
-    # Check for appended overlays inside the EXE or companion .OVL/.OVR/.RTL file
+    # Check for appended overlays inside the EXE (Borland FBOV, RTLink RTLK, or chained MZ) or companion .OVR/.OVL/.RTL
     trailing = raw[header.image_end_offset :]
-    overlays = parse_rtlink_overlay_container(
-        trailing,
-        base_file_offset=header.image_end_offset,
-        source_file=path.name,
-    )
+    is_borland = False
+    overlays = parse_borland_ovr(trailing, source_file=path.name)
+    if overlays:
+        is_borland = True
+    if not overlays:
+        overlays = parse_rtlink_overlay_container(
+            trailing,
+            base_file_offset=header.image_end_offset,
+            source_file=path.name,
+        )
 
     if not overlays:
         ovl_candidates: list[Path] = []
         if overlay_file:
             ovl_candidates.append(Path(overlay_file))
         else:
-            for ext in (".ovl", ".OVL", ".ovr", ".OVR", ".rtl", ".RTL"):
+            seen_resolved: set[Path] = set()
+            for ext in (".ovr", ".OVR", ".ovl", ".OVL", ".rtl", ".RTL"):
                 cand = path.with_suffix(ext)
                 if cand.exists():
-                    ovl_candidates.append(cand)
+                    rcand = cand.resolve()
+                    if rcand not in seen_resolved:
+                        seen_resolved.add(rcand)
+                        ovl_candidates.append(cand)
         for cand in ovl_candidates:
-            overlays.extend(
-                parse_rtlink_overlay_container(cand.read_bytes(), base_file_offset=0, source_file=cand.name)
-            )
+            c_bytes = cand.read_bytes()
+            borl = parse_borland_ovr(c_bytes, source_file=cand.name)
+            if borl:
+                overlays.extend(borl)
+                is_borland = True
+            else:
+                overlays.extend(
+                    parse_rtlink_overlay_container(c_bytes, base_file_offset=0, source_file=cand.name)
+                )
 
     sidecar = path.with_suffix(".meta.json")
     meta = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {}
@@ -109,13 +132,16 @@ def load_target(
         thunk_bounds = (s, e)
 
     valid_ovl_ids = {o.overlay_id for o in overlays} if overlays else None
-    thunks = scan_thunk_table(
-        resident_code=resident_code,
-        resident_segment=load_segment,
-        valid_overlay_ids=valid_ovl_ids,
-        patterns=patterns,
-        thunk_region_bounds=thunk_bounds,
-    )
+    if is_borland and valid_ovl_ids:
+        thunks = scan_vroomm_thunks(resident_code, load_segment, valid_ovl_ids)
+    else:
+        thunks = scan_thunk_table(
+            resident_code=resident_code,
+            resident_segment=load_segment,
+            valid_overlay_ids=valid_ovl_ids,
+            patterns=patterns,
+            thunk_region_bounds=thunk_bounds,
+        )
 
     # If thunks were found (e.g. real E8/EA/idx table) and raw overlays exist after MZ or in .RTL, solve them!
     if thunks and not overlays:
@@ -133,6 +159,22 @@ def load_target(
         solve_reps = solve_overlay_file_offsets(src_blobs, thunks, align=16, min_start_by_source=min_starts)
         overlays = extract_solved_overlays(src_blobs, solve_reps, thunks)
 
+    # Detect target family (Clipper p-code VM, MS Pascal Illegal Pcode, Borland, MS C 5/6, RTLink/MSLINK)
+    det = detect_target_family(
+        raw,
+        resident_code,
+        data_bytes,
+        has_overlays=bool(overlays),
+        is_borland=is_borland,
+        has_rtlink_e8_ea=any(t.pattern_name.startswith("rtlink_e8_ea") for t in thunks),
+    )
+    meta["target_detection"] = det.to_dict()
+    if det.pcode_segments:
+        meta["pcode_segments"] = det.pcode_segments
+    if det.stop_decompilation:
+        meta["stop_decompilation"] = True
+        meta["stop_reason"] = det.stop_reason
+
     image = BinaryImage(
         source_path=str(path),
         source_kind="mz_binary",
@@ -148,6 +190,7 @@ def load_target(
         packer_detected=packer_name,
         packer_status=p_status,
         unpacked=was_unpacked,
+        target_kind=det.target_kind,
         symbols=dict(meta.get("symbols", {})),
         metadata=meta,
     )

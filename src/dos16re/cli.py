@@ -93,7 +93,12 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {
         "source": image.source_path,
         "source_kind": image.source_kind,
+        "target_kind": image.target_kind,
+        "target_detection": image.metadata.get("target_detection"),
+        "pcode_segments": image.metadata.get("pcode_segments", []),
         "packer_detected": image.packer_detected,
+        "packer_status": image.packer_status,
+        "packer_advice": image.metadata.get("packer_advice"),
         "unpacked": image.unpacked,
         "mz_header": image.mz_header.to_dict() if image.mz_header else None,
         "entry_point": image.entry_point.to_dict(),
@@ -197,13 +202,30 @@ def _cmd_xrefs(args: argparse.Namespace) -> int:
 
 
 def _cmd_decompile(args: argparse.Namespace) -> int:
-    _, program, xref_db, functions, _, matcher = _load_pipeline(
+    image, program, xref_db, functions, _, matcher = _load_pipeline(
         args.target,
         trace_path=args.trace,
         sigs_path=args.sigs,
         thunk_patterns_path=args.thunk_patterns,
         overlay_file=args.overlay_file,
     )
+    if image.metadata.get("stop_decompilation"):
+        reason = image.metadata.get("stop_reason", "Unsupported non-x86 VM/p-code target")
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "ok": False,
+                        "command": "decompile",
+                        "error": {"code": image.target_kind, "message": reason},
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"[STOPPED CLEANLY: {image.target_kind}] {reason}")
+        return 0
     style = args.style
 
     if args.func:

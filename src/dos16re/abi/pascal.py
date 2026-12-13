@@ -205,8 +205,12 @@ def _analyze_function_abi(
                 except ValueError:
                     pass
 
-    # Detect calling convention
-    calling_conv = "pascal" if stack_cleanup > 0 else ("pascal" if has_bp_frame else "unknown")
+    # Detect calling convention: MS C 5/6 uses `cdecl` (caller cleans stack with `add sp, N`), MS Pascal uses `pascal` (`ret/retf N`)
+    is_msc_cdecl = (
+        stack_cleanup == 0
+        and xref_db.program.image.target_kind in ("dos16_msc_small", "dos16_msc_medium")
+    )
+    calling_conv = "cdecl" if is_msc_cdecl else ("pascal" if stack_cleanup > 0 else ("pascal" if has_bp_frame else "unknown"))
 
     # Collect BP-relative accesses: positive = params, negative = locals
     param_sizes: dict[int, int] = {}
@@ -262,15 +266,13 @@ def _analyze_function_abi(
     if not is_nested:
         static_link_bp_offset = None
 
-    # Build Pascal parameter list (Pascal pushes left-to-right => highest BP offset is arg_1!)
-    # If stack_cleanup > 0 and some 2-byte slots weren't directly referenced, still cover them
+    # Build parameter list: Pascal pushes left-to-right (highest BP offset = arg_1); cdecl pushes right-to-left (lowest BP offset = arg_1)
     if stack_cleanup > 0 and not param_sizes:
         for off in range(first_param_bp, first_param_bp + stack_cleanup, 2):
             param_sizes[off] = 2
 
-    # Merge adjacent 2-byte accesses belonging to a 4-byte parameter (e.g. DX:AX / REAL4 at [bp+6] and [bp+8])
     params: list[ParamInfo] = []
-    sorted_param_offs = sorted(param_sizes.keys(), reverse=True)  # Pascal: highest offset = leftmost arg
+    sorted_param_offs = sorted(param_sizes.keys(), reverse=(calling_conv != "cdecl"))
     arg_idx = 1
     for bp_off in sorted_param_offs:
         is_sl = is_nested and bp_off == static_link_bp_offset
