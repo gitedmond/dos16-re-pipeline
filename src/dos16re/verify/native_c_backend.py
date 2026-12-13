@@ -365,7 +365,9 @@ class NativeCCompiledLibrary:
         cmd = [self.compiler, "-shared", "-O1", "-std=c99", "-Wno-unused-variable", "-Wno-unused-label"]
         if os.name != "nt":
             cmd.append("-fPIC")
-        cmd.extend([str(self.c_path), "-o", str(self.lib_path), "-lm"])
+        cmd.extend([str(self.c_path), "-o", str(self.lib_path)])
+        if os.name != "nt":
+            cmd.append("-lm")
 
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -387,7 +389,22 @@ class NativeCCompiledLibrary:
             fn.argtypes = [_CTYPE_MAP.get(pt, ctypes.c_int16) for pt, _pn in params]
 
     def close(self) -> None:
-        self._tmpdir.cleanup()
+        if os.name == "nt" and getattr(self, "cdll", None) is not None:
+            try:
+                import _ctypes  # type: ignore
+
+                handle = self.cdll._handle
+                self.cdll = None  # type: ignore[assignment]
+                self._c_data_mem = None  # type: ignore[assignment]
+                self._c_stack_mem = None  # type: ignore[assignment]
+                self._init_reg_syms = {}
+                _ctypes.FreeLibrary(handle)
+            except Exception:
+                pass
+        try:
+            self._tmpdir.cleanup()
+        except OSError:
+            pass
 
 
 class NativeCEvaluator:

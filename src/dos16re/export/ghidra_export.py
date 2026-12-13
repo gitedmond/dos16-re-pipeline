@@ -276,6 +276,9 @@ def build_ghidra_headless_command(
     """Build the exact `analyzeHeadless` CLI invocation for live JVM verification."""
     resident_bin = bundle_dir / "resident.bin"
     bundle_json = bundle_dir / "ghidra_bundle.json"
+    script_dirs = [str(bundle_dir)]
+    if verify_script_path.parent != bundle_dir:
+        script_dirs.append(str(verify_script_path.parent))
     return [
         str(analyze_headless),
         str(project_dir),
@@ -289,7 +292,7 @@ def build_ghidra_headless_command(
         "x86:LE:16:Real Mode",
         "-noanalysis",
         "-scriptPath",
-        f"{bundle_dir}{';' if str(analyze_headless).endswith('.bat') else ':'}{verify_script_path.parent}",
+        ";".join(script_dirs),
         "-postScript",
         "import_dos16re_to_ghidra.py",
         str(bundle_json),

@@ -409,11 +409,13 @@ class PtySession:
 
         def _read(n: int) -> bytes:
             assert proc.stdout is not None
-            return proc.stdout.read1(n) if hasattr(proc.stdout, "read1") else proc.stdout.read(1)
+            return proc.stdout.read(1)
 
         def _write(data: bytes) -> None:
             assert proc.stdin is not None
-            proc.stdin.write(data)
+            # Over raw pipes on Windows (without ConPTY), translate bare CR to CRLF so readline() wakes up
+            payload = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            proc.stdin.write(payload)
             proc.stdin.flush()
 
         def _alive() -> bool:
@@ -422,6 +424,10 @@ class PtySession:
         def _close() -> None:
             if proc.poll() is None:
                 proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
             kernel32.ClosePseudoConsole(hpc)
 
         self._read_fn = _read
