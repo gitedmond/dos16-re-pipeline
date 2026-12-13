@@ -49,3 +49,46 @@ jobs:
           dos16re --no-emu who-writes fixtures/generated/real_rtlink/auto_manifest/manifest.json DS:3B58 --json
           dos16re --no-emu reachable fixtures/generated/real_rtlink/auto_manifest/manifest.json ovl2_dead_legacy_handler --from resident_main_entry --json
           dos16re --no-emu gate fixtures/generated/real_rtlink/auto_manifest/manifest.json show_popup_box --json
+
+  ghidra-headless:
+    name: ubuntu-latest (live headless Ghidra JVM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Ghidra 11.2.1
+        id: cache-ghidra
+        uses: actions/cache@v4
+        with:
+          path: /opt/ghidra
+          key: ghidra-11.2.1-PUBLIC-20241105
+
+      - name: Download Ghidra (if not cached)
+        if: steps.cache-ghidra.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p /opt/ghidra
+          sudo chown -R "$USER":"$USER" /opt/ghidra
+          curl -fsSL -o /tmp/ghidra.zip "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_11.2.1_build/ghidra_11.2.1_PUBLIC_20241105.zip"
+          unzip -q /tmp/ghidra.zip -d /tmp/ghidra_extract
+          mv /tmp/ghidra_extract/ghidra_11.2.1_PUBLIC/* /opt/ghidra/
+          rm -rf /tmp/ghidra.zip /tmp/ghidra_extract
+
+      - name: Install dos16re dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run live headless Ghidra JVM integration test
+        env:
+          GHIDRA_INSTALL_DIR: /opt/ghidra
+        run: pytest -v tests/test_ghidra_headless_integration.py
+

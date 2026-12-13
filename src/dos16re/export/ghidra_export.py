@@ -41,10 +41,35 @@ def _resolve_region_addr(region_blocks, region_id, orig_seg, orig_off):
     return _seg_addr(orig_seg, orig_off)
 
 
+def _resolve_bundle_path():
+    # 1. Headless CLI arg: -postScript import_dos16re_to_ghidra.py /path/to/ghidra_bundle.json
+    try:
+        sargs = getScriptArgs()
+        if sargs and len(sargs) > 0 and os.path.exists(str(sargs[0])):
+            return str(sargs[0])
+    except Exception:
+        pass
+    # 2. GhidraScript sourceFile sibling
+    try:
+        sf = sourceFile
+        if sf is not None:
+            cand = os.path.join(sf.getParentFile().getAbsolutePath(), "ghidra_bundle.json")
+            if os.path.exists(cand):
+                return cand
+    except Exception:
+        pass
+    # 3. Standard Python __file__ sibling
+    try:
+        cand = os.path.join(os.path.dirname(__file__), "ghidra_bundle.json")
+        if os.path.exists(cand):
+            return cand
+    except Exception:
+        pass
+    return askFile("Select dos16re ghidra_bundle.json", "Import").getAbsolutePath()
+
+
 def run():
-    bundle_path = os.path.join(os.path.dirname(__file__), "ghidra_bundle.json")
-    if not os.path.exists(bundle_path):
-        bundle_path = askFile("Select dos16re ghidra_bundle.json", "Import").getAbsolutePath()
+    bundle_path = _resolve_bundle_path()
 
     with open(bundle_path, "r") as fp:
         bundle = json.load(fp)
@@ -70,7 +95,11 @@ def run():
         existing = mem.getBlock(rid)
         if existing is None:
             # overlay=True creates an authentic Ghidra OVERLAY address space at runtime_segment:0000
-            blk = mem.createInitializedBlock(rid, start_addr, raw, is_overlay)
+            try:
+                from java.io import ByteArrayInputStream
+                blk = mem.createInitializedBlock(rid, start_addr, ByteArrayInputStream(raw), len(raw), monitor, is_overlay)
+            except Exception:
+                blk = mem.createInitializedBlock(rid, start_addr, raw, is_overlay)
             blk.setRead(True)
             blk.setWrite(region["kind"] == "data")
             blk.setExecute(region["kind"] != "data")
@@ -153,9 +182,122 @@ def run():
     )
 
 
-if __name__ == "__main__":
+if __name__ in ("__main__", "__builtin__"):
     run()
 '''
+
+_GHIDRA_VERIFY_SCRIPT = '''# Ghidra Headless Verification Post-Script for dos16re
+# @category DOS16RE
+# @author dos16re
+import json
+import os
+
+def run():
+    sargs = getScriptArgs()
+    out_path = str(sargs[0]) if (sargs and len(sargs) > 0) else "ghidra_verify_result.json"
+    mem = currentProgram.getMemory()
+    sym_tbl = currentProgram.getSymbolTable()
+    ref_mgr = currentProgram.getReferenceManager()
+
+    blocks = []
+    overlay_blocks = []
+    for blk in mem.getBlocks():
+        info = {
+            "name": blk.getName(),
+            "start": str(blk.getStart()),
+            "size": int(blk.getSize()),
+            "is_overlay": bool(blk.isOverlay()),
+        }
+        blocks.append(info)
+        if blk.isOverlay():
+            overlay_blocks.append(blk.getName())
+
+    labels = []
+    it = sym_tbl.getAllSymbols(True)
+    while it.hasNext():
+        s = it.next()
+        if s.getName() and not s.isExternal():
+            labels.append(s.getName())
+
+    ref_count = 0
+    rit = ref_mgr.getReferenceIterator(currentProgram.getMinAddress())
+    while rit.hasNext():
+        rit.next()
+        ref_count += 1
+
+    payload = {
+        "program_name": currentProgram.getName(),
+        "language_id": str(currentProgram.getLanguageID()),
+        "blocks": blocks,
+        "overlay_blocks": sorted(overlay_blocks),
+        "label_count": len(labels),
+        "labels_sample": sorted(labels)[:25],
+        "reference_count": ref_count,
+    }
+    with open(out_path, "w") as fp:
+        json.dump(payload, fp, indent=2)
+    println("dos16re Ghidra verification wrote: " + out_path)
+
+if __name__ in ("__main__", "__builtin__"):
+    run()
+'''
+
+
+def find_ghidra_headless(ghidra_dir: str | Path | None = None) -> Path | None:
+    """Locate Ghidra's `analyzeHeadless` (or `analyzeHeadless.bat` on Windows)."""
+    import os
+    import shutil
+
+    exe_name = "analyzeHeadless.bat" if os.name == "nt" else "analyzeHeadless"
+    candidates: list[Path] = []
+    if ghidra_dir:
+        candidates.append(Path(ghidra_dir) / "support" / exe_name)
+    env_dir = os.environ.get("GHIDRA_INSTALL_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "support" / exe_name)
+    on_path = shutil.which(exe_name)
+    if on_path:
+        candidates.append(Path(on_path))
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
+
+
+def build_ghidra_headless_command(
+    analyze_headless: Path,
+    project_dir: Path,
+    bundle_dir: Path,
+    verify_script_path: Path,
+    verify_out_json: Path,
+    *,
+    project_name: str = "dos16re_ci",
+) -> list[str]:
+    """Build the exact `analyzeHeadless` CLI invocation for live JVM verification."""
+    resident_bin = bundle_dir / "resident.bin"
+    bundle_json = bundle_dir / "ghidra_bundle.json"
+    return [
+        str(analyze_headless),
+        str(project_dir),
+        project_name,
+        "-import",
+        str(resident_bin),
+        "-overwrite",
+        "-loader",
+        "BinaryLoader",
+        "-processor",
+        "x86:LE:16:Real Mode",
+        "-noanalysis",
+        "-scriptPath",
+        f"{bundle_dir}{';' if str(analyze_headless).endswith('.bat') else ':'}{verify_script_path.parent}",
+        "-postScript",
+        "import_dos16re_to_ghidra.py",
+        str(bundle_json),
+        "-postScript",
+        verify_script_path.name,
+        str(verify_out_json),
+        "-deleteProject",
+    ]
 
 
 def export_ghidra_bundle(
@@ -198,13 +340,16 @@ def export_ghidra_bundle(
 
     bundle_path = out / "ghidra_bundle.json"
     script_path = out / "import_dos16re_to_ghidra.py"
+    verify_script_path = out / "verify_dos16re_ghidra_import.py"
     bundle_path.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
     script_path.write_text(_GHIDRA_IMPORT_SCRIPT, encoding="utf-8")
+    verify_script_path.write_text(_GHIDRA_VERIFY_SCRIPT, encoding="utf-8")
 
     return {
         "out_dir": str(out),
         "bundle_json": str(bundle_path),
         "ghidra_script": str(script_path),
+        "ghidra_verify_script": str(verify_script_path),
         "uses_ghidra_overlay_spaces": True,
         "overlay_spaces_exported": overlay_spaces_count,
         "regions_exported": len(regions_meta),

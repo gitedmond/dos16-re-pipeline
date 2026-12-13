@@ -38,7 +38,7 @@ See [`docs/FIELD_GUIDE.md`](docs/FIELD_GUIDE.md) for DOSBox-X workflows, [`harne
 | Automatic recovery of arbitrary compiler jump-table `switch` blocks (beyond compare cascades) | Supported |
 | Automatic segment inference for unreferenced overlays never captured in any dump or called via constant far call | Supported |
 | Native C compiler backend (`gcc`/`clang`) for external-oracle harness execution | Supported |
-| Live headless Ghidra integration test (executing `import_dos16re_to_ghidra.py` inside a real Ghidra JVM) | Planned |
+| Live headless Ghidra integration test (executing `import_dos16re_to_ghidra.py` inside a real Ghidra JVM) | Supported |
 
 ### Tool Comparison
 
