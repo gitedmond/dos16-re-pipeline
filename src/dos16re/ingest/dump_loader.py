@@ -142,7 +142,7 @@ def load_live_dump(
     traces: list[TraceEvent] = []
     trace_file = manifest.get("trace_file")
     if trace_file:
-        tf = Path(trace_file)
+        tf = Path(str(trace_file).replace("\\", "/"))
         if not tf.is_absolute():
             tf = base_dir / tf
         if tf.exists():

@@ -243,11 +243,20 @@ def build_manifest_from_dumps(
     if symbols_path and Path(symbols_path).exists():
         symbols = json.loads(Path(symbols_path).read_text(encoding="utf-8"))
 
+    def _rel_posix(p: Path) -> str:
+        try:
+            return Path(os.path.relpath(p.resolve(), out.resolve())).as_posix()
+        except ValueError:
+            return p.as_posix()
+
+    import os as _os
+    os = _os
+
     manifest: dict[str, Any] = {
         "schema_version": 2,
         "source_name": exe_p.name,
-        "source_exe": str(exe_p),
-        "rtl_files": [str(p) for p in resolved_rtl_paths],
+        "source_exe": _rel_posix(exe_p),
+        "rtl_files": [_rel_posix(p) for p in resolved_rtl_paths],
         "packer_detected": packer,
         "packer_status": "packed_use_dump" if packer else "unpacked",
         "load_segment": f"0x{primary.cs:04X}",
@@ -270,11 +279,14 @@ def build_manifest_from_dumps(
             }
             for t in thunks
         ],
-        "dumps": [dm.to_dict() for dm in dump_mappings],
+        "dumps": [
+            {**dm.to_dict(), "dump_path": _rel_posix(Path(dm.dump_path)) if dm.dump_path else ""}
+            for dm in dump_mappings
+        ],
         "symbols": symbols,
     }
     if trace_file:
-        manifest["trace_file"] = str(Path(trace_file))
+        manifest["trace_file"] = str(trace_file).replace("\\", "/")
 
     manifest_path = out / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
