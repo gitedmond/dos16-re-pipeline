@@ -5,14 +5,38 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dos16re"
 version = "0.1.0"
-description = "Specialized 16-bit DOS + RTLink overlay + 1988 Microsoft Pascal reverse-engineering and decompilation pipeline"
+description = "16-bit DOS segmented-memory reverse-engineering & decompilation pipeline for RTLink (INT 3Fh) overlays and 1988 Microsoft Pascal applications"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
+keywords = [
+    "reverse-engineering",
+    "decompiler",
+    "dos",
+    "ms-dos",
+    "16-bit",
+    "x86-16",
+    "segmented-memory",
+    "rtlink",
+    "int-3fh",
+    "overlays",
+    "microsoft-pascal",
+    "dosbox-x",
+    "ghidra",
+    "unicorn-engine",
+    "capstone",
+    "legacy-modernization",
+]
 dependencies = [
     "capstone>=5.0.0",
     "unicorn>=2.0.0",
     "pyyaml>=6.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/gitedmond/dos16-re-pipeline"
+Repository = "https://github.com/gitedmond/dos16-re-pipeline"
+Issues = "https://github.com/gitedmond/dos16-re-pipeline/issues"
 
 [project.optional-dependencies]
 dev = [

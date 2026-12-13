@@ -1,0 +1,36 @@
+# dos16re — 16-Bit DOS Segmented-Memory, RTLink Overlay & Microsoft Pascal Reverse-Engineering Pipeline
+
+> Repo: https://github.com/gitedmond/dos16-re-pipeline
+> License: MIT | Runtime: Python 3.11+ (Capstone + Unicorn + PyYAML; no Ghidra/JDK install required)
+
+## What this tool solves
+Standard decompilers (Ghidra, Reko) break on real-mode 16-bit MS-DOS executables that use:
+- Segmented memory (`seg:off` aliasing and dynamic `DS`/`ES` registers)
+- Pocket Soft `.RTLink` / Microsoft Overlay Manager (`INT 3Fh`) dynamic overlays loaded into overlapping runtime segments (e.g., `0x3000:0000`) via thunk stubs
+- 1988 Microsoft Pascal 4.0 ABI (`__pascal` callee-cleanup `RET N`/`RETF N`, nested procedure static links `ss:[bx-disp]`, length-prefixed `LSTRING`s, 4/8-byte `REAL` math helpers)
+- Indirect register-relative memory writes (e.g., `mov byte ptr [di+20h], 1`) missed by static XREF analysis
+
+`dos16re` flattens overlapping RTLink overlays into non-overlapping 64 KiB-aligned 32-bit virtual addresses, resolves thunk tables into direct call edges, enriches static analysis with Unicorn or DOSBox-X dynamic traces, decompiles to readable C/Pascal-like code, differentially verifies emitted C against real 16-bit x86 execution, and optionally exports a Ghidra import bundle.
+
+## CLI Commands
+- `dos16re inspect <target.exe|manifest.json> [--trace trace.json] [--sigs custom.yaml] [--thunk-patterns thunks.yaml] [--json]`
+- `dos16re flatten <target> [--out dir] [--json]`
+- `dos16re xrefs <target> [--trace trace.json] [--string SUBSTR] [--to FUNC_OR_ADDR] [--unresolved] [--json]`
+- `dos16re decompile <target> [--func NAME_OR_ADDR] [--overlay ID] [--style c|pascal] [--out PATH]`
+- `dos16re verify <target> [--func NAME_OR_ADDR] [--vectors vectors.json] [--cases N] [--json]`
+- `dos16re export-ghidra <target> --out dir [--trace trace.json]`
+
+## Key Files
+- `src/dos16re/ingest/mz.py` — DOS MZ header, relocations, packer detection & pluggable unpacker hooks
+- `src/dos16re/ingest/rtlink.py` — RTLink / `INT 3Fh` overlay container & configurable thunk pattern scanner
+- `src/dos16re/ingest/dump_loader.py` — Standardized DOSBox-X live memory dump (`manifest.json`) & `trace.json` loader
+- `src/dos16re/flatten/flattener.py` — Non-overlapping 32-bit overlay flattener & thunk resolver
+- `src/dos16re/flatten/xrefs.py` — 16-bit Capstone disassembler, call graph, string & XREF database
+- `src/dos16re/abi/pascal.py` — 1988 MS Pascal ABI, stack cleanup, and nested static-link detector
+- `src/dos16re/abi/default_signatures.yaml` — Extensible YAML runtime helper signatures (`REAL4`/`REAL8`, `LSTRING`, `INT 21h`)
+- `src/dos16re/emu/oracle.py` — Built-in Unicorn 16-bit real-mode emulator with dynamic `INT 3Fh` overlay swapping
+- `src/dos16re/emu/trace_enrich.py` — Merges Unicorn or DOSBox-X traces to resolve `DS`/`ES` and `[di+xx]` accesses
+- `src/dos16re/decompile/` — 16-bit x86 IR, lifter, optimizer, CFG structurer (`if`/`else`, `while`, `switch`), C/Pascal emitter
+- `src/dos16re/verify/` — C-subset AST evaluator and differential verification harness
+- `src/dos16re/export/ghidra_export.py` — Exports `ghidra_bundle.json` + `import_dos16re_to_ghidra.py`
+- `fixtures/build_corpus.py` — Self-contained 12-function 16-bit DOS + RTLink + MS Pascal test binary & live dump generator
