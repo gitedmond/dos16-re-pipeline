@@ -1045,6 +1045,28 @@ def _cmd_map_screen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_coverage(args: argparse.Namespace) -> int:
+    from dos16re.ingest.dump_loader import load_trace_json
+    from dos16re.query.coverage import compute_re_coverage, render_coverage_markdown
+
+    _image, program, _xrefs, functions, _enrichment, _matcher = _load_pipeline(
+        args.target,
+        trace_path=getattr(args, "trace", None),
+        sigs_path=getattr(args, "sigs", None),
+    )
+    traces = load_trace_json(args.trace) if getattr(args, "trace", None) else []
+    cov = compute_re_coverage(program, functions, traces=traces)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(render_coverage_markdown(cov), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "coverage", "data": cov}, indent=2))
+    else:
+        print(render_coverage_markdown(cov))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dos16re",
@@ -1180,6 +1202,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ms.add_argument("--out", default=None, help="Optional output Markdown report path")
     p_ms.add_argument("--json", action="store_true", help="Output JSON")
     p_ms.set_defaults(func_handler=_cmd_map_screen)
+
+    p_cov = sub.add_parser("coverage", help="Report overlay residency and dynamic function execution coverage")
+    _add_common(p_cov)
+    p_cov.add_argument("--out", default=None, help="Optional output Markdown report path")
+    p_cov.add_argument("--json", action="store_true", help="Output JSON")
+    p_cov.set_defaults(func_handler=_cmd_coverage)
 
     p_ww = sub.add_parser("who-writes", help="Find all static and trace-confirmed instructions that write to <seg:off | DS:off>")
     _add_common(p_ww)

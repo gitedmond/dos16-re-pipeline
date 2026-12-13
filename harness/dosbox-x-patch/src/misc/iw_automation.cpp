@@ -208,6 +208,12 @@ struct AutomationState {
     };
     uint16_t ems_frame_seg = 0xE000;
     EmsSlot ems_slots[4];
+
+    /* Coverage-guided autodump on new overlay loads */
+    bool autodump_enabled = false;
+    std::string autodump_prefix = "autodump";
+    int autodump_count = 0;
+    std::vector<uint64_t> autodump_seen_hashes;
 };
 
 static AutomationState g;
@@ -914,6 +920,20 @@ static void step_state_machine(const ScreenSnapshot& snap, double emu_ms, double
         return;
     }
 
+    if (cmd.op == "autodump") {
+        std::vector<std::string> toks = split_ws(cmd.arg);
+        if (!toks.empty() && to_lower_ascii(toks[0]) == "on") {
+            g.autodump_enabled = true;
+            g.autodump_prefix = (toks.size() >= 2) ? toks[1] : "autodump";
+            log_run("autodump enabled prefix=" + g.autodump_prefix);
+        } else {
+            g.autodump_enabled = false;
+            log_run("autodump disabled");
+        }
+        advance_cmd();
+        return;
+    }
+
     if (cmd.op == "exit") {
         finish_run("DONE");
         return;
@@ -1130,6 +1150,32 @@ void AUTOMATION_NoteInt21(void) {
             oss << std::setw(4) << phys_readw(sp_phys + static_cast<PhysPt>(6 + i * 2));
         }
         append_line("fileio.log", oss.str());
+    }
+
+    if (g.autodump_enabled && op == "read" && reg_cx >= 256 && !fname.empty()) {
+        std::string lc_fn = to_lower_ascii(fname);
+        if (lc_fn.find(".exe") != std::string::npos ||
+            lc_fn.find(".rtl") != std::string::npos ||
+            lc_fn.find(".ovl") != std::string::npos) {
+            uint64_t sig = 14695981039346656037ULL;
+            PhysPt p_cs = (static_cast<PhysPt>(SegValue(cs)) << 4) + reg_ip;
+            sig ^= static_cast<uint64_t>(p_cs);
+            sig *= 1099511628211ULL;
+            sig ^= static_cast<uint64_t>(reg_cx);
+            sig *= 1099511628211ULL;
+            for (char c : lc_fn) {
+                sig ^= static_cast<uint8_t>(c);
+                sig *= 1099511628211ULL;
+            }
+            bool seen = std::find(g.autodump_seen_hashes.begin(), g.autodump_seen_hashes.end(), sig) != g.autodump_seen_hashes.end();
+            if (!seen && g.autodump_count < 64) {
+                g.autodump_seen_hashes.push_back(sig);
+                g.autodump_count++;
+                std::string dname = g.autodump_prefix + "_" + std::to_string(g.autodump_count);
+                perform_memory_dump(dname, 0, 0xA0000);
+                append_line("coverage.log", "autodump=" + dname + " file=" + fname + " bytes=" + std::to_string(reg_cx));
+            }
+        }
     }
 
     if (g.dumpon.armed && g.dumpon.remaining > 0) {
