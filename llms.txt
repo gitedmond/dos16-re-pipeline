@@ -1,36 +1,136 @@
-# dos16re — 16-Bit DOS Segmented-Memory, RTLink Overlay & Microsoft Pascal Reverse-Engineering Pipeline
+# dos16re — AI Agent Index & Stable JSON Schemas
 
-> Repo: https://github.com/gitedmond/dos16-re-pipeline
-> License: MIT | Runtime: Python 3.11+ (Capstone + Unicorn + PyYAML; no Ghidra/JDK install required)
+> Repo: https://github.com/gitedmond/dos16-re-pipeline | License: MIT
+> Core (pure Python `--no-emu`): `pyyaml==6.0.4` | Optional native (`[dev]`/`[emu]`): `capstone==5.0.9`, `unicorn==2.1.4`, `keystone-engine==0.9.2`
 
-## What this tool solves
-Standard decompilers (Ghidra, Reko) break on real-mode 16-bit MS-DOS executables that use:
-- Segmented memory (`seg:off` aliasing and dynamic `DS`/`ES` registers)
-- Pocket Soft `.RTLink` / Microsoft Overlay Manager (`INT 3Fh`) dynamic overlays loaded into overlapping runtime segments (e.g., `0x3000:0000`) via thunk stubs
-- 1988 Microsoft Pascal 4.0 ABI (`__pascal` callee-cleanup `RET N`/`RETF N`, nested procedure static links `ss:[bx-disp]`, length-prefixed `LSTRING`s, 4/8-byte `REAL` math helpers)
-- Indirect register-relative memory writes (e.g., `mov byte ptr [di+20h], 1`) missed by static XREF analysis
+## Standard JSON Envelope & Error Schema
+Every CLI command supports `--json`. Errors NEVER print unstructured tracebacks when `--json` is passed:
+```json
+{
+  "schema_version": 1,
+  "ok": false,
+  "command": "<subcommand>",
+  "error": {
+    "code": "emulation_unavailable | valueerror | filenotfounderror | keyerror | runtimeerror | clipper_pcode_vm",
+    "message": "<human readable reason>"
+  }
+}
+```
+Exit codes: `0` = success, `1` = command/input error or verification failure, `2` = emulation unavailable (`--no-emu` or missing Unicorn).
 
-`dos16re` flattens overlapping RTLink overlays into non-overlapping 64 KiB-aligned 32-bit virtual addresses, resolves thunk tables into direct call edges, enriches static analysis with Unicorn or DOSBox-X dynamic traces, decompiles to readable C/Pascal-like code, differentially verifies emitted C against real 16-bit x86 execution, and optionally exports a Ghidra import bundle.
+## Commands & JSON Schemas
 
-## CLI Commands
-- `dos16re inspect <target.exe|manifest.json> [--trace trace.json] [--sigs custom.yaml] [--thunk-patterns thunks.yaml] [--json]`
-- `dos16re flatten <target> [--out dir] [--json]`
-- `dos16re xrefs <target> [--trace trace.json] [--string SUBSTR] [--to FUNC_OR_ADDR] [--unresolved] [--json]`
-- `dos16re decompile <target> [--func NAME_OR_ADDR] [--overlay ID] [--style c|pascal] [--out PATH]`
-- `dos16re verify <target> [--func NAME_OR_ADDR] [--vectors vectors.json] [--cases N] [--json]`
-- `dos16re export-ghidra <target> --out dir [--trace trace.json]`
+### 1. `dos16re [--no-emu] build-manifest --exe <exe> [--rtl <rtl>]... --dump <path:cs=...,ds=...,ss=...[,id=...]>... --out <dir> --json`
+Response:
+```json
+{
+  "schema_version": 1, "ok": true, "command": "build-manifest",
+  "data": {
+    "manifest_path": "str",
+    "packer_detected": "str|null",
+    "thunks_detected": 8,
+    "overlays_solved": 3,
+    "solve_reports": {"1": {"overlay_id": 1, "source_file": "str", "solved_file_offset": "0x...", "agreed_count": 3, "total_targets": 3, "confidence": 1.0, "conflicts": []}},
+    "dumps": [{"dump_id": "dump1", "cs": "0x1000", "ds": "0x2000", "ss": "0x5000", "resident_overlays": {"0x3000": 1}, "match_scores": {"0x3000": 1.0}}]
+  }
+}
+```
 
-## Key Files
-- `src/dos16re/ingest/mz.py` — DOS MZ header, relocations, packer detection & pluggable unpacker hooks
-- `src/dos16re/ingest/rtlink.py` — RTLink / `INT 3Fh` overlay container & configurable thunk pattern scanner
-- `src/dos16re/ingest/dump_loader.py` — Standardized DOSBox-X live memory dump (`manifest.json`) & `trace.json` loader
-- `src/dos16re/flatten/flattener.py` — Non-overlapping 32-bit overlay flattener & thunk resolver
-- `src/dos16re/flatten/xrefs.py` — 16-bit Capstone disassembler, call graph, string & XREF database
-- `src/dos16re/abi/pascal.py` — 1988 MS Pascal ABI, stack cleanup, and nested static-link detector
-- `src/dos16re/abi/default_signatures.yaml` — Extensible YAML runtime helper signatures (`REAL4`/`REAL8`, `LSTRING`, `INT 21h`)
-- `src/dos16re/emu/oracle.py` — Built-in Unicorn 16-bit real-mode emulator with dynamic `INT 3Fh` overlay swapping
-- `src/dos16re/emu/trace_enrich.py` — Merges Unicorn or DOSBox-X traces to resolve `DS`/`ES` and `[di+xx]` accesses
-- `src/dos16re/decompile/` — 16-bit x86 IR, lifter, optimizer, CFG structurer (`if`/`else`, `while`, `switch`), C/Pascal emitter
-- `src/dos16re/verify/` — C-subset AST evaluator and differential verification harness
-- `src/dos16re/export/ghidra_export.py` — Exports `ghidra_bundle.json` + `import_dos16re_to_ghidra.py`
-- `fixtures/build_corpus.py` — Self-contained 12-function 16-bit DOS + RTLink + MS Pascal test binary & live dump generator
+### 2. `dos16re [--no-emu] import-dosbox-log <log_file> --out <trace.jsonl> [--dump-id <id>] --json`
+Canonical JSONL line schema:
+```json
+{"seq": 41, "cs": "0x3000", "ip": "0x0006", "op": "w", "seg": "0x2000", "off": "0x3B58", "size": 1, "value": 1, "dump_id": "dump2", "regs": {"di": "0x3B38"}}
+```
+Response: `{"schema_version": 1, "ok": true, "command": "import-dosbox-log", "data": {"log_file": "str", "out_jsonl": "str", "records_written": 2}}`
+
+### 3. `dos16re [--no-emu] inspect <target> [--trace <file>] [--sigs <yaml>] --json`
+Response keys: `source`, `source_kind`, `target_kind`, `target_detection`, `pcode_segments`, `packer_detected`, `packer_status`, `packer_advice`, `unpacked`, `mz_header`, `entry_point`, `flatten`, `xrefs_summary`, `enrichment`, `functions`, `strings`.
+
+### 4. `dos16re [--no-emu] flatten <target> [--out <dir>] --json`
+Response keys: `source_path`, `target_kind`, `packer_status`, `resident_region`, `data_region`, `overlay_count`, `overlays`, `overlay_relocations_applied`, `dumps`, `thunk_total`, `thunk_resolved`, `thunk_unresolved`, `thunks`.
+
+### 5. `dos16re [--no-emu] xrefs <target> [--string SUBSTR | --to FUNC | --unresolved] --json`
+Response keys: `summary`, `enrichment`, `xrefs` (or list of `{string, xrefs}` when `--string` is set).
+
+### 6. `dos16re [--no-emu] decompile <target> [--func NAME_OR_ADDR] [--overlay ID] [--style c|pascal] [--out PATH] --json`
+Response:
+```json
+{
+  "schema_version": 1, "ok": true, "command": "decompile",
+  "data": {"function": {"name": "str", "...": "..."}, "style": "c", "code": "str", "rounding_idioms": [{"idiom": "trunc_0501", "formula": "trunc(x + 0.501)"}]}
+}
+```
+Note: On Clipper/dBASE p-code VM targets, stops cleanly with `ok: false, error.code: "clipper_pcode_vm"`.
+
+### 7. `dos16re [--no-emu] who-writes <target> <seg:off | DS:off> --json`
+Response:
+```json
+{
+  "schema_version": 1, "ok": true, "command": "who-writes",
+  "data": {
+    "target": "2000:3B58", "target_offset": "0x3B58", "target_flat_addr": "0x00023B58", "field": "PolicyRec.exp_rating_flag",
+    "confirmed_writer_count": 1,
+    "writers": [{"evidence": "trace_confirmed_indirect|static_direct", "function": "str", "flat_addr": "0x...", "provenance": "str", "instruction": "str", "base_reg": "di", "base_value": "0x3B38", "displacement": 32, "dump_id": "dump2", "trace_seq": 41}],
+    "unresolved_indirect_candidates": []
+  }
+}
+```
+
+### 8. `dos16re [--no-emu] reachable <target> <function> [--from <entry>] --json`
+Response:
+```json
+{
+  "schema_version": 1, "ok": true, "command": "reachable",
+  "data": {
+    "reachable": true, "verdict": "reachable | no caller anywhere (dead) | unreachable from <entry>",
+    "from": "str", "target": "str", "target_flat_addr": "0x...",
+    "proof_nodes": ["entry", "...", "target"],
+    "proof_edges": [{"from_function": "str", "from_insn": "0x...", "to_function": "str", "to_addr": "0x...", "edge_kind": "thunk_call|call|stored_far_fn_ptr", "via_thunk_id": 0}]
+  }
+}
+```
+
+### 9. `dos16re [--no-emu] gate <target> <function> --json`
+Response:
+```json
+{
+  "schema_version": 1, "ok": true, "command": "gate",
+  "data": {
+    "target": "str", "target_flat_addr": "0x...", "provenance": "str", "call_site_count": 1,
+    "call_sites": [{"caller": "str", "call_site_addr": "0x...", "call_kind": "call|thunk_call", "guard_summary": "StateCfg.state_option (DS:0x0124) == 1 AND (...)", "guard_paths": [["..."]]}]
+  }
+}
+```
+
+### 10. `dos16re [--no-emu] strings <target> [--show-sites] [--filter SUBSTR] --json`
+Response: `{"schema_version": 1, "ok": true, "command": "strings", "data": {"string_count": N, "strings": [{"string": {...}, "site_count": M, "sites": [{"function": "str", "site_addr": "0x...", "condition": "str"}]}]}}`
+
+### 11. `dos16re watch-run <target> <function> [--arg A]... [--reg di=0x3B38]... [--mem 0x01C0=f64:12.5]... --json`
+Response:
+```json
+{
+  "schema_version": 1, "ok": true, "command": "watch-run",
+  "data": {
+    "function": "str", "ax_i16": 11, "overlays_loaded": [1],
+    "trapped": false, "trap_kind": "fpu_denormal|fpu_invalid|null", "trap_vector": "0x75|null", "trap_message": "str",
+    "watch_count": 3,
+    "watch_events": [{"seq": 1, "op": "r|w", "seg": "0x2000", "off": "0x01C0", "field": "RatingWork.fpu_input_r8", "size": 8, "value": 0, "insn": "str"}]
+  }
+}
+```
+
+### 12. `dos16re verify <target> --mode fidelity|external-oracle [--oracle-cases FILE --harness FILE] --json`
+- Fidelity mode: `{"schema_version": 1, "ok": true, "command": "verify", "verification_kind": "decompiler_fidelity", "all_passed": true, "functions_verified": N, "reports": [...]}`
+- External oracle mode (works with `--no-emu`): `{"schema_version": 1, "ok": true, "command": "verify", "data": {"verification_kind": "external_oracle", "total_cases": N, "passed_cases": N, "failed_cases": 0, "passed": true, "mismatches": []}}`
+
+### 13. `dos16re fuzz <target> --func <name> [--trials 30] --json`
+Response: `{"schema_version": 1, "ok": true, "command": "fuzz", "data": {"verification_kind": "property_fuzz_fidelity", "func_name": "str", "trials_run": 30, "passed_trials": 30, "trapped_trials": 4, "failed": false, "original_counterexample": null, "shrunk_counterexample": null, "shrink_steps": 0}}`
+
+### 14. `dos16re [--no-emu] learn-sigs <target> --example <func>=<SIG_NAME>[:<cat>] [--out file.yaml] --json`
+Response: `{"schema_version": 1, "ok": true, "command": "learn-sigs", "data": {"out": "str", "signatures": [{"name": "str", "category": "str", "pattern_hex": "str"}]}}`
+
+### 15. `dos16re [--no-emu] export-ghidra <target> --out <dir> --json`
+Response: `{"out_dir": "str", "bundle_json": "str", "ghidra_script": "str", "uses_ghidra_overlay_spaces": true, "overlay_spaces_exported": 3, "regions_exported": 5, "functions_exported": N, "xrefs_exported": M}`
+
+### 16. `dos16re [--no-emu] report <target> [--who-writes LOC]... [--reachable FN]... [--from ENTRY] [--gate FN]... --out <dir> --json`
+Response: `{"schema_version": 1, "ok": true, "command": "report", "data": {"out_dir": "str", "index_md": "str", "pages_written": N, "pages": [{"question": "str", "file": "str", "path": "str"}]}}`

@@ -1,0 +1,15 @@
+{
+  "data_offset": 37,
+  "symbols": {
+    "borl_main": {
+      "kind": "code",
+      "overlay_id": null,
+      "offset": "0x0010"
+    },
+    "borl_calc_tax": {
+      "kind": "code",
+      "overlay_id": 1,
+      "offset": "0x0000"
+    }
+  }
+}

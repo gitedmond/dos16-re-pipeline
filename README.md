@@ -1,304 +1,167 @@
-# `dos16re` — 16-Bit DOS Segmented-Memory, RTLink Overlay & Microsoft Pascal Decompiler Pipeline
+# `dos16re` — 16-Bit DOS Segmented-Memory, RTLink Overlay & Microsoft Pascal RE Pipeline
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Architecture: 16-bit x86 Real Mode](https://img.shields.io/badge/arch-x86--16%20real--mode-orange.svg)](#architecture)
+[![Pure Python --no-emu](https://img.shields.io/badge/static%20mode-pure%20Python%20--no--emu-brightgreen.svg)](#pure-python---no-emu-mode)
 
-**A specialized reverse-engineering, overlay-flattening, and differentially verified decompilation pipeline for 16-bit MS-DOS segmented-memory executables** — built specifically for **Pocket Soft `.RTLink` / Microsoft Overlay Manager (`INT 3Fh`) dynamic overlays** and **1988 Microsoft Pascal 4.0** (as well as mixed Microsoft C / DOS legacy business applications).
+A reverse-engineering, overlay-flattening, behavioural-query, and decompiler-fidelity toolkit for **16-bit real-mode MS-DOS applications** — focused on **Pocket Soft `.RTLink` (`E8/EA/idx` thunks, raw overlays, shared `.RTL` libraries)**, **1988 Microsoft Pascal 4.0 (`INT 34h-3Dh` x87 emulator, `INT 75h` traps, `LSTRING`, `SET`, nested static links)**, and live **DOSBox-X** multi-dump analysis.
 
-> **Looking for a Ghidra or Reko alternative (or preprocessor) for 16-bit DOS segmented overlays?**
-> `dos16re` flattens overlapping 16-bit overlays into a non-overlapping 32-bit virtual address map, resolves RTLink thunk tables into direct call graphs, enriches static analysis with live **DOSBox-X** or **Unicorn** execution traces (resolving opaque `[di+20h]` indirect writes), emits structured C/Pascal-like code, verifies output bit-for-bit against real 16-bit x86 execution, and can optionally export the flattened project straight into **Ghidra**.
-
----
-
-## When Should You Use `dos16re`?
-
-If you (or your coding agent) are reverse-engineering or modernizing a legacy 16-bit DOS application and hitting any of these walls, this tool was built for you:
-
-- **Ghidra / Reko call graphs shatter on RTLink or `INT 3Fh` overlays** — Multiple overlays load dynamically into the exact same 16-bit runtime segment (e.g., `0x3000:0000`), and every cross-overlay call bounces through a thunk table neither tool understands.
-- **Packed DOS `.EXE` + live DOSBox-X dumps** — Your main executable is packed (PKLITE, LZEXE, EXEPACK, custom stub) and you already have unpacked memory dumps or dynamic traces from a patched **DOSBox-X** / Python micro-emulator.
-- **1988 Microsoft Pascal 4.0 binaries** — Reko guesses `MSC 5` from shared startup code, and generic C decompilers choke on Pascal callee-cleanup (`RETF N`), nested procedure static links (`ss:[bx-2]`), length-prefixed `LSTRING`s, and 4-/8-byte `REAL` math helpers.
-- **Static XREF search misses indirect struct/flag writes** — Critical business logic writes through register-relative pointers like `mov byte ptr [di+20h], 1`, which static-only analysis cannot trace across overlay thunks.
-- **Legacy migration / behavioral parity** — You need **provable behavioral equivalence** (insurance rating math, financial rounding rules, state-code branching) verified differentially against the real 16-bit machine code.
+> **Honesty note:** Every feature below is proven on **synthetic 16-bit x86 corpora** built by [`fixtures/build_corpus.py`](fixtures/build_corpus.py) (zero third-party binaries or dumps are committed). Built-in Unicorn differential checks prove **decompiler fidelity** (emitted C matches executed 16-bit machine code), **not** business correctness — use `dos16re verify --mode external-oracle` with captured real-application I/O pairs to verify business parity.
 
 ---
 
-## How `dos16re` Compares to Ghidra, Reko, and IDA Pro
+## Status Matrix: Tested vs. Planned
+
+| Capability | Status | Backing Test(s) |
+| :--- | :--- | :--- |
+| Real `.RTLink` `E8 rel16; EA off16 seg16; idx(1\|2B)` thunk table auto-detection (including 120-entry packed runs) | **Tested (synthetic)** | `test_phase1_real_rtlink_corpus_flattens_with_100pct_thunk_resolution_and_cross_overlay_call_graph`, `test_phase1_large_120_entry_e8_ea_idx16_thunk_table_detection` |
+| Raw overlays inside `.EXE` (after packed root) + separate shared `.RTL` runtime library | **Tested (synthetic)** | `test_phase1_real_rtlink_corpus_flattens_with_100pct_thunk_resolution_and_cross_overlay_call_graph` |
+| Prologue-alignment file offset solver (`55 8B EC`, `81 EC`, etc.) with confidence & conflict reporting | **Tested (synthetic)** | `test_phase1_prologue_solver_reports_confidence_and_conflicts` |
+| Per-overlay relocation tables applied during flattening | **Tested (synthetic)** | `test_phase1_real_rtlink_corpus_flattens_with_100pct_thunk_resolution_and_cross_overlay_call_graph` |
+| Multi-dump resident overlay identification (two 1 MB dumps holding different overlays at `0x3000`, masking relocs & patched x87 bytes) | **Tested (synthetic)** | `test_phase1_real_rtlink_corpus_flattens_with_100pct_thunk_resolution_and_cross_overlay_call_graph` |
+| Automatic `manifest.json` generation from raw 1 MB DOSBox-X dumps + `.EXE`/`.RTL` (`build-manifest`) | **Tested (synthetic)** | `test_phase2_cli_build_manifest_and_import_dosbox_log_no_emu` |
+| Packed root detection as `"packed, use a dump"` (refuses to guess-unpack unknown custom packers) | **Tested (synthetic)** | `test_phase1_real_rtlink_corpus_flattens_with_100pct_thunk_resolution_and_cross_overlay_call_graph` |
+| Canonical JSONL watch traces (`{seq, cs, ip, op, seg, off, size, value}`) & DOSBox-X log importer (`import-dosbox-log`) | **Tested (synthetic)** | `test_phase2_cli_build_manifest_and_import_dosbox_log_no_emu` |
+| Microsoft x87 emulator `INT 34h-3Dh` decoding & lifting in BOTH unpatched (file) and patched (`9B D8..DF` dump) forms | **Tested (synthetic)** | `test_phase3_int34_3d_decodes_identically_in_unpatched_and_patched_forms`, `test_phase3_int3c_segment_override_fpu_decode` |
+| FPU denormal & NaN exceptions trapped cleanly via `INT 75h` / IRQ13 ("this input traps", no emulator crash) | **Tested (synthetic)** | `test_phase3_fpu_denormal_and_nan_trap_via_int75_without_crashing` |
+| Rounding idiom recognition: `trunc(x * 10^n + 0.5001)`, `trunc(x + 0.501)`, `floor(x + 0.5)` | **Tested (synthetic)** | `test_phase3_int34_3d_decodes_identically_in_unpatched_and_patched_forms`, `test_phase3_rounding_idiom_floor_half_up`, `test_phase3_rounding_and_set_and_nested_parent_vars_verified_differentially` |
+| MS Pascal `REAL4`/`REAL8`, `LSTRING`, 255-element `SET`, `TRUNC`/`ROUND` signatures + YAML signature learner (`learn-sigs`) | **Tested (synthetic)** | `test_runtime_helpers_auto_recognized_without_symbols`, `test_phase3_rounding_and_set_and_nested_parent_vars_verified_differentially`, `test_phase3_signature_learner_learns_and_matches_yaml` |
+| Nested MS Pascal procedures with `[bp+n]` / `ss:[bx-2]` static links displaying parent variable names | **Tested (synthetic)** | `test_ms_pascal_abi_params_locals_and_nested_static_link`, `test_phase3_rounding_and_set_and_nested_parent_vars_verified_differentially` |
+| Behavioural commands: `who-writes`, `reachable` (incl. dead code), `gate`, `strings --show-sites`, `watch-run` | **Tested (synthetic)** | `test_phase4_who_writes_finds_register_relative_di_plus_20h_via_trace`, `test_phase4_reachable_proves_path_and_detects_dead_function`, `test_phase4_gate_expresses_branch_conditions_in_data_terms`, `test_phase4_strings_show_sites_reports_popup_function_and_condition`, `test_phase4_watch_run_logs_field_named_reads_writes_and_denormal_trap` |
+| Decompiler fidelity check, external-oracle harness verification, and property-based fuzzer with counterexample shrinking | **Tested (synthetic)** | `test_differential_verification_all_12_functions_zero_mismatches`, `test_phase5_external_oracle_verification_runs_in_no_emu_mode`, `test_phase5_fuzz_including_denormals_and_boundary_reals`, `test_phase5_fuzzer_shrinks_counterexample_to_minimal_input` |
+| Other targets: MS LINK (`INT 3Fh`), Borland `.OVR`/VROOMM, Clipper p-code VM clean stop, MS C 5/6 small & medium, MS Pascal `"Illegal Pcode"` | **Tested (synthetic)** | `test_all_three_overlays_overlap_at_runtime_and_flatten_cleanly`, `test_phase6_borland_ovr_vroomm_flattens_decompiles_and_verifies`, `test_phase6_clipper_pcode_vm_detected_and_stops_cleanly`, `test_phase6_msc_5_6_small_and_medium_models_cdecl_decompile_and_verify`, `test_phase6_ms_pascal_illegal_pcode_detected_and_reported` |
+| Ghidra export creating true `OVERLAY` address spaces per overlay (`overlay=True`) + resolved thunk references | **Tested (JSON + AST)** | `test_phase7_ghidra_export_uses_true_overlay_address_spaces` |
+| Auditable Markdown `report` pages (addresses, `dump_id`, `trace_seq`) + JSON outputs & JSON errors | **Tested (synthetic)** | `test_phase7_report_command_writes_auditable_markdown_pages_with_evidence`, `test_phase7_json_output_and_json_errors_across_commands` |
+| Pure-Python `--no-emu` mode running all static stages with zero native wheels (`unicorn`/`capstone`/`keystone`) | **Tested (CI matrix)** | `test_no_emu_static_pipeline_end_to_end_real_rtlink`, `test_no_emu_other_targets_static_detection` |
+| Automatic recovery of arbitrary compiler jump-table `switch` blocks (beyond compare cascades) | **Planned** | — |
+| Native C compiler backend (`gcc`/`clang`) for external-oracle harness execution | **Planned** | — |
+| Live headless Ghidra integration test (executing `import_dos16re_to_ghidra.py` inside a real Ghidra JVM) | **Planned** | — |
+
+### Honest Tool Comparison
 
 | Capability | `dos16re` | Ghidra | Reko | IDA Pro |
-| :--- | :---: | :---: | :---: | :---: |
-| 16-bit DOS `MZ` + segmented memory (`seg:off`) | Yes | Partial | Yes | Strong |
-| Automatic `.RTLink` / `INT 3Fh` overlay flattening & thunk resolution | **Built-in** | Needs custom loader | Limited | Manual / scripts |
-| 1988 Microsoft Pascal ABI (`RETF N`, nested static links, `LSTRING`, `REAL4/8`) | **Built-in + YAML** | Noisy C output | Partial | Disassembly only |
-| Hybrid dynamic trace enrichment (DOSBox-X / Unicorn `[di+xx]` resolution) | **Built-in** | Manual scripting | No | Debugger scripting |
-| Readable C-like decompilation verified against real 16-bit x86 execution | **Built-in verifier** | No verifier | No verifier | No 16-bit decompiler |
-| Footprint & dependencies | Lightweight Python (~25 MB) | ~1.5–2+ GB (JDK + Ghidra) | .NET runtime | Paid license |
-| Export flattened overlays & symbols to Ghidra | **Built-in (`export-ghidra`)** | Native | N/A | N/A |
+| :--- | :--- | :--- | :--- | :--- |
+| General 32/64-bit flat binaries | Not a goal | Mature | Mature | Mature |
+| `.RTLink` `E8/EA/idx` + raw/`.RTL` overlay solver + multi-dump matching | **Tested (synthetic)** | Needs custom loader | Limited | Manual / scripts |
+| `INT 34h-3Dh` unpatched & patched x87 lifting + rounding idioms | **Tested (synthetic)** | Partial | Partial | Disassembly only |
+| `INT 75h` denormal trap modeling + `watch-run` field tracing | **Tested (synthetic)** | No | No | Debugger scripting |
+| Direct behavioural queries (`who-writes`, `reachable`, `gate`, `report`) | **Tested (synthetic)** | Scriptable | No | Scriptable |
+| Pure-Python static mode (`--no-emu`, zero native wheels) | **Tested (CI)** | Requires JDK (~1.5 GB) | Requires .NET | Commercial binary |
 
 ---
 
-## Architecture
+## Pure-Python `--no-emu` Mode
 
-```mermaid
-flowchart LR
-    A["16-bit DOS .EXE / .OVL\n(or DOSBox-X Live Dump JSON)"] --> B["1. Ingest & Unpack\nMZ Header + Relocs + Unpacker Hook"]
-    B --> C["2. RTLink Flattener\nNon-overlapping 32-bit Map\nThunk Resolver + XREFs"]
-    C --> D["3. MS Pascal ABI & Sigs\nRETF N Params/Locals\nNested Static Links\nREAL4/8 & LSTRING Helpers"]
-    T["Dynamic Execution Traces\n(Built-in Unicorn 16-bit Oracle\nor DOSBox-X fptrace JSON)"] --> E["4. Hybrid Trace Enrichment\nResolves DS/ES & Indirect\n[di+20h]/[si+xx] Struct Fields"]
-    D --> E
-    E --> F["5. Lifter, Optimizer &\nCFG Structurer\nif/else, while, switch"]
-    F --> G["Readable C / Pascal Code\n+ Provenance & XREFs"]
-    F --> H["Optional Ghidra Bundle\nghidra_bundle.json +\nimport_dos16re_to_ghidra.py"]
-    G --> I["6. Differential Verifier\nEmitted C vs. Unicorn 16-bit\nReal-Mode Execution"]
+Corporate or locked-down environments sometimes block native wheels (`unicorn`, `capstone`, `keystone-engine`). `dos16re` installs with **only `pyyaml` as a required dependency**, and ships a pure-Python 16-bit 8086/286 + x87 (`INT 34h-3Dh` & `D8..DF`) disassembler so every static stage works with `--no-emu` (or `DOS16RE_NO_EMU=1`):
+
+```powershell
+# Pure-Python static install (no native wheels)
+pip install --no-deps -e .
+pip install pyyaml==6.0.4
+
+# Full install with pinned native wheels (Unicorn + Capstone + Keystone + pytest)
+pip install -e ".[dev]"
 ```
 
-### Flattened Address Layout
-Because every 16-bit x86 segment is at most 64 KiB (`0x10000`), each region receives a deterministic 64 KiB-aligned base so the low 16 bits always match the original 16-bit offset:
-
-| Region | Flat Base | Runtime 16-bit Segment | Purpose |
-| :--- | :--- | :--- | :--- |
-| `resident` | `0x00010000` | `0x1000` (load seg) | Resident code, RTLink thunk table, MS Pascal runtime helpers |
-| `data` | `0x00020000` | `0x2000` (DS) | Globals, `LSTRING`s, runtime structs (e.g. `PolicyRec`) |
-| `ovl1` | `0x00110000` | `0x3000` (pool 0) | Overlay 1 (collides with `ovl2`/`ovl3` at runtime) |
-| `ovl2` | `0x00120000` | `0x3000` (pool 0) | Overlay 2 (collides with `ovl1`/`ovl3` at runtime) |
-| `ovl3` | `0x00130000` | `0x3000` (pool 0) | Overlay 3 (collides with `ovl1`/`ovl2` at runtime) |
+Emulation-only commands (`watch-run`, `verify --mode fidelity`, `fuzz`) cleanly return exit code `2` and a structured JSON error (`"code": "emulation_unavailable"`) when `--no-emu` is active.
 
 ---
 
 ## Quickstart
 
-### Windows (PowerShell)
 ```powershell
 git clone https://github.com/gitedmond/dos16-re-pipeline.git
 cd dos16-re-pipeline
-
 python -m venv .venv
-.\.venv\Scripts\pip.exe install -r requirements.txt
-.\.venv\Scripts\pip.exe install --no-deps -e .
+.\.venv\Scripts\pip.exe install -e ".[dev]"
 
-# Run the full test suite (includes 12-function differential verification)
-.\.venv\Scripts\pytest.exe -v
-
-# (Optional) Rebuild the 16-bit DOS + RTLink + MS Pascal test corpus
+# Rebuild all synthetic corpora (MS LINK INT 3Fh, real RTLink + .RTL + 2 dumps, Borland/Clipper/MS C/Pcode)
 .\.venv\Scripts\python.exe -m fixtures.build_corpus
-```
 
-### Linux / macOS
-```bash
-git clone https://github.com/gitedmond/dos16-re-pipeline.git
-cd dos16-re-pipeline
-
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/pip install --no-deps -e .
-.venv/bin/pytest -v
+# Run full test suite (47 tests)
+.\.venv\Scripts\pytest.exe -v
 ```
 
 ---
 
-## CLI Usage Examples
+## Workflows & CLI Examples
 
-All stages are exposed through the `dos16re` CLI (with `--json` support for scripting and AI agent workflows):
-
-### 1. Inspect a Packed DOS `.EXE` or Live Dump Manifest
+### 1. From Raw DOSBox-X Dumps + Packed `.EXE` / `.RTL` -> Auto `manifest.json`
 ```powershell
-dos16re inspect fixtures/generated/legacy_rating_packed.exe
-dos16re inspect fixtures/generated/live_dump/manifest.json --json
+# Import a DOSBox-X debugger memory-watch log into canonical JSONL format
+dos16re --no-emu import-dosbox-log dosbox_watch.log --dump-id dump2 --out watch_trace.jsonl
+
+# Auto-generate manifest.json: detects E8/EA/idx thunks, solves raw overlay file offsets
+# in .EXE and .RTL via prologue alignment, and identifies which overlay sits in each dump
+dos16re --no-emu build-manifest `
+  --exe app_rtlink.exe `
+  --rtl shared_rt.rtl `
+  --dump dump1.bin:cs=1000,ds=2000,ss=5000,id=dump1 `
+  --dump dump2.bin:cs=1000,ds=2000,ss=5000,id=dump2 `
+  --trace watch_trace.jsonl `
+  --out work_manifest
 ```
 
-### 2. Flatten Overlapping RTLink Overlays & Resolve Thunks
+### 2. Canonical JSONL Watch Trace Format
+Any patched emulator (DOSBox-X, Bochs, Python micro-emulator) can emit one JSON object per line:
+```json
+{"seq": 41, "cs": "0x3000", "ip": "0x0006", "op": "w", "seg": "0x2000", "off": "0x3B58", "size": 1, "value": 1, "dump_id": "dump2", "regs": {"di": "0x3B38", "ds": "0x2000"}}
+```
+Required fields: `seq`, `cs`, `ip`, `op` (`"r"` or `"w"`), `seg`, `off`, `size`, `value`. Optional fields: `dump_id`, `overlay_id`, `base_reg`, `base_value`, `displacement`, `regs`.
+
+### 3. Answer Behavioural Questions Directly
 ```powershell
-dos16re flatten fixtures/generated/legacy_rating.exe --out out/flat
-```
-Writes `flattened_map.json` plus `resident.bin`, `data.bin`, `ovl1.bin`, `ovl2.bin`, `ovl3.bin`.
+# Who writes UI flag DS:3B58 (including indirect `mov [di+20h], al` with di=3B38)?
+dos16re --no-emu who-writes work_manifest/manifest.json DS:3B58 --json
 
-### 3. Query Cross-References, Pascal `LSTRING`s, and Trace-Resolved Indirects
+# Is a function reachable across near/far/thunk/function-pointer edges, or dead?
+dos16re --no-emu reachable work_manifest/manifest.json ovl2_dead_legacy_handler --from resident_main_entry
+
+# What data conditions gate a call site (e.g. state option & company code)?
+dos16re --no-emu gate work_manifest/manifest.json show_popup_box
+
+# Which function displays every UI string, and under what condition?
+dos16re --no-emu strings work_manifest/manifest.json --show-sites
+
+# Run a rating math function in Unicorn and log every field-named read/write (and INT 75h traps!)
+dos16re watch-run work_manifest/manifest.json ovl1_round_half_up_501 --mem 0x01C0=f64:10.4995
+
+# Generate one auditable Markdown page per question with addresses, dump IDs & trace seqs
+dos16re --no-emu report work_manifest/manifest.json `
+  --who-writes DS:3B58 `
+  --reachable ovl1_round_half_up_501 `
+  --reachable ovl2_dead_legacy_handler `
+  --from resident_main_entry `
+  --gate show_popup_box `
+  --out out/audit_pages
+```
+
+### 4. Learn Runtime Signatures, Verify Honestly & Fuzz
 ```powershell
-# Find Pascal length-prefixed string XREFs
-dos16re xrefs fixtures/generated/live_dump/manifest.json --string "TX"
+# Learn masked YAML runtime signatures from 1-2 user-named examples
+dos16re --no-emu learn-sigs work_manifest/manifest.json --example PAS_SET_IN=MY_SET_IN:pascal_set --out learned.yaml
 
-# Find all callers (including RTLink thunk calls) to a function
-dos16re xrefs fixtures/generated/live_dump/manifest.json --to ovl1_calc_base_rate
+# Decompiler fidelity check (lifted C vs. Unicorn 16-bit execution)
+dos16re verify fixtures/generated/live_dump/manifest.json --mode fidelity --cases 8
 
-# Inspect remaining unresolved indirect memory accesses
-dos16re xrefs fixtures/generated/live_dump/manifest.json --unresolved
+# External oracle check (lifted C + user harness vs. captured real-application I/O pairs; works with --no-emu!)
+dos16re --no-emu verify work_manifest/manifest.json --mode external-oracle --oracle-cases captures.json --harness fixtures/example_oracle_harness.py
+
+# Property-based fuzzing with IEEE-754 denormals, NaNs, boundaries & minimal counterexample shrinking
+dos16re fuzz work_manifest/manifest.json --func ovl1_round_half_up_501 --trials 30
 ```
 
-### 4. Decompile into Readable C-Like (or Pascal-Like) Code
+### 5. Export to Ghidra (True `OVERLAY` Address Spaces)
 ```powershell
-# Single function with trace-enriched indirect struct annotations
-dos16re decompile fixtures/generated/live_dump/manifest.json --func ovl2_check_exp_rating_flag
-
-# Single overlay in Pascal-like syntax
-dos16re decompile fixtures/generated/legacy_rating.exe --overlay 1 --style pascal
-
-# Batch-decompile every region to out/decompiled/*.c
-dos16re decompile fixtures/generated/live_dump/manifest.json --out out/decompiled
+dos16re --no-emu export-ghidra work_manifest/manifest.json --out out/ghidra
 ```
-
-Example emitted C output for `ovl2_check_exp_rating_flag`:
-```c
-/* Function: ovl2_check_exp_rating_flag | Provenance: (ovl2, 3000:002C) | Flat: 0x0012002C
- * ABI: pascal (far, stack_cleanup=4B, nested=False)
- * Observed DS: 0x2000
- * XREFs in: 0x000100CD(thunk_call)
- * Trace-resolved indirect: ds:[di+4] -> PolicyRec.territory_code (@ data+0x0104)
- * Trace-resolved indirect: ds:[di+32] -> PolicyRec.exp_rating_flag (@ data+0x0120)
- */
-int16_t ovl2_check_exp_rating_flag(int16_t arg_1, int16_t arg_2) {
-    int16_t ax = 0;
-    int16_t cx = 0;
-    int16_t di = 0;
-    int16_t dx = 0;
-    ax = arg_1;
-    if ((ax == 1)) {
-        cx = arg_2;
-        if (((int16_t)(cx) < (int16_t)(0x1388))) {
-            dx = mem_i16((di + 4));
-            if (((int16_t)(dx) <= (int16_t)(0))) {
-            } else {
-                mem_write_u8((di + 0x20), 1);  /* trace: PolicyRec.exp_rating_flag @ data+0x0120 */
-                ax = 1;
-                return ax;
-            }
-        }
-    }
-    mem_write_u8((di + 0x20), 0);
-    ax = 0;
-    return ax;
-}
-```
-
-### 5. Run Differential Verification (Emitted C vs. Real 16-Bit x86 Execution)
-```powershell
-dos16re verify fixtures/generated/live_dump/manifest.json --cases 8
-```
-
-### 6. Export a Lightweight Ghidra Import Bundle (No Local Ghidra Required)
-```powershell
-dos16re export-ghidra fixtures/generated/live_dump/manifest.json --out out/ghidra
-```
-Produces `ghidra_bundle.json`, flattened `.bin` blocks, and `import_dos16re_to_ghidra.py` ready to run inside Ghidra's Script Manager on any machine where Ghidra is installed.
+Creates `ghidra_bundle.json`, per-region `.bin` files, and `import_dos16re_to_ghidra.py`, which creates one Ghidra **`OVERLAY` memory block (`overlay=True`) per overlay** at its actual 16-bit runtime segment (`3000:0000`) and turns thunk call sites into native Ghidra `RefType.UNCONDITIONAL_CALL` references pointing into the target overlay's `OVERLAY` address space.
 
 ---
 
-## Bringing Your Real DOS Binary / DOSBox-X Dump
+## Agent Integration & JSON Schemas
 
-When applying this pipeline to a real packed 16-bit DOS + RTLink + 1988 MS Pascal application, you have **two integration paths**:
-
-### Option A: Live DOSBox-X Memory Dump + Trace Import (Recommended for Packed / Custom RTLink Apps)
-If your target uses an uncommon DOS packer or custom RTLink revision and you have a patched DOSBox-X memory dumper or trace logger:
-
-1. Dump the unpacked resident segment (`resident.bin`), data segment (`data.bin`), and each RTLink overlay block (`ovl1.bin`, `ovl2.bin`, ...) into a folder.
-2. Create a `manifest.json` describing the segments, overlay table, and optional known struct offsets (see [`fixtures/generated/live_dump/manifest.json`](fixtures/generated/live_dump/manifest.json) for a full working example):
-   ```json
-   {
-     "schema_version": 1,
-     "source_name": "LEGACY.EXE",
-     "load_segment": "0x1000",
-     "data_segment": "0x2000",
-     "entry_point": {"segment": "0x1000", "offset": "0x0000"},
-     "resident_bin": "resident.bin",
-     "data_bin": "data.bin",
-     "overlays": [
-       {"overlay_id": 1, "name": "ovl_rating", "pool_id": 0, "runtime_segment": "0x3000", "bin": "ovl1.bin"}
-     ],
-     "thunks": [
-       {"resident_offset": "0x0000", "target_overlay_id": 1, "target_offset": "0x0040", "target_name": "calc_rate"}
-     ],
-     "symbols": {
-       "PolicyRec_exp_rating_flag": {"kind": "data", "offset": "0x0120", "struct": "PolicyRec", "field": "exp_rating_flag"}
-     },
-     "trace_file": "trace.json"
-   }
-   ```
-3. Export your watched memory reads/writes (`[di+20h]`, etc.) into `trace.json` matching the schema in [`src/dos16re/ingest/dump_loader.py`](src/dos16re/ingest/dump_loader.py) (or [`fixtures/generated/live_dump/trace.json`](fixtures/generated/live_dump/trace.json)).
-4. Run `dos16re inspect`, `dos16re xrefs`, `dos16re decompile`, and `dos16re verify` directly against `manifest.json`.
-
-### Option B: Direct `.EXE` + Companion `.OVL` + Custom Patterns/Signatures
-If your target is an unpacked (or supported packed) DOS `MZ` binary with standard `INT 3Fh` or custom thunk stubs:
-
-1. **Custom RTLink thunk stubs (`--thunk-patterns my_thunks.yaml`):**
-   ```yaml
-   thunk_patterns:
-     - name: custom_rtlink_stub
-       prefix_hex: "CD 3F"
-       stub_size: 5
-       overlay_id_offset: 2
-       overlay_id_size: 1
-       target_offset_offset: 3
-       target_offset_size: 2
-   ```
-2. **Custom 1988 MS Pascal runtime helpers (`--sigs my_pascal_sigs.yaml`):**
-   ```yaml
-   signatures:
-     - name: PAS_R8_ROUND
-       category: real8_math
-       semantic_op: r8_round
-       return_type: int32_t
-       arity: 1
-       param_types: [double]
-       pattern_hex: "55 89 E5 ?? ??"
-   ```
-3. **Custom DOS unpacker hook:** Register a detector + unpacker function via `DEFAULT_UNPACKER_REGISTRY.register(...)` in [`src/dos16re/ingest/mz.py`](src/dos16re/ingest/mz.py).
-
----
-
-## Using `dos16re` with AI Coding Agents
-
-This repository ships with [`llms.txt`](llms.txt) at the root for fast agent onboarding, and every CLI command supports `--json` output for structured tool calling:
-- Start by running `dos16re inspect <target> --json` to get overlays, thunks, discovered functions, and Pascal ABI metadata.
-- Use `dos16re xrefs <target> --string "<popup text>" --json` or `--unresolved --json` to locate target routines and indirect register writes.
-- Use `dos16re decompile <target> --func <name>` to retrieve clean, provenance-annotated C code, and `dos16re verify <target> --func <name> --json` to confirm zero behavioral drift against 16-bit x86 execution.
-
----
-
-## Built-In 16-Bit Test Corpus (12 Verified Functions)
-
-[`fixtures/build_corpus.py`](fixtures/build_corpus.py) assembles a genuine 16-bit x86 DOS MZ executable (both unpacked and ZPK1-packed, plus a `live_dump/` manifest + `trace.json`) with **3 overlapping RTLink overlays all mapped to `0x3000`** and **11 RTLink `INT 3Fh` thunk stubs**:
-
-| Region | Function | Key Features Verified |
-| :--- | :--- | :--- |
-| `resident` | `resident_quote_pipeline` | Entry orchestrator calling across `ovl3` & `ovl2` via thunks + `[di+0x20]` flag check |
-| `ovl1` | `ovl1_calc_base_rate` | Multi-branch `if`/`else`, MS Pascal `RETF 4` callee cleanup |
-| `ovl1` | `ovl1_calc_experience_mod` | Fixed-point scaled rounding (`imul`, `cwd`, `idiv`) + zero-divisor guard |
-| `ovl1` | `ovl1_sum_schedule_loop` | `while` loop with header re-evaluation and early-exit `break` cap |
-| `ovl1` | `ovl1_dispatch_state_factor` | Multi-way `switch` dispatch (4 state codes + `default`) |
-| `ovl2` | `ovl2_apply_real4_surcharge` | Folded MS Pascal 4-byte `REAL` math (`PAS_R4_MUL`, `PAS_R4_ADD`, `PAS_R4_ROUND`) |
-| `ovl2` | `ovl2_check_exp_rating_flag` | Indirect `[di+0x04]` read & `[di+0x20]` write resolved via trace enrichment |
-| `ovl2` | `ovl2_check_state_lstring` | Folded length-prefixed Pascal `LSTRING` helpers (`PAS_LSTR_EQ`, `PAS_LSTR_LEN`) |
-| `ovl2` | `ovl2_nested_adjust_outer` / `_inner` | 1988 MS Pascal nested procedure with static link (`ss:[bx-2]`) |
-| `ovl3` | `ovl3_cross_overlay_quote` | Nested cross-overlay calls (`ovl3 -> ovl1 -> ovl3 -> ovl1`) swapping live at `0x3000` |
-| `ovl3` | `ovl3_clamp_and_deductible` | Bitwise flag testing (`test`), signed comparisons, and min/max clamping |
-| `ovl3` | `ovl3_multi_tier_loop` | `do-while` / loop counter accumulation with unsigned right shift (`shr`) |
-
----
-
-## Repository Layout
-
-```text
-dos16-re-pipeline/
-├── LICENSE                      # MIT License
-├── llms.txt                     # Concise index for AI coding agents
-├── pyproject.toml
-├── requirements.txt
-├── README.md
-├── src/dos16re/
-│   ├── cli.py                   # `dos16re` CLI entry point
-│   ├── models.py                # Shared dataclasses (SegAddr, OverlayDescriptor, FunctionInfo, etc.)
-│   ├── ingest/                  # DOS MZ, unpacker hooks, RTLink containers/thunks, live dump JSON
-│   ├── flatten/                 # Non-overlapping 32-bit flattener + Capstone 16-bit XREF database
-│   ├── abi/                     # 1988 MS Pascal ABI analyzer + YAML runtime signature recognizer
-│   ├── emu/                     # Unicorn 16-bit real-mode oracle (RTLink swapping) + trace enrichment
-│   ├── decompile/               # 16-bit IR, lifter, optimizer, CFG structurer, C/Pascal emitter
-│   ├── export/                  # Ghidra JSON bundle + Python import script generator
-│   └── verify/                  # Recursive-descent C-subset evaluator + differential verifier
-├── fixtures/
-│   ├── asm16.py                 # Verified pure 16-bit x86 assembler helper (Keystone + Capstone check)
-│   ├── build_corpus.py          # Generates 16-bit DOS + RTLink + MS Pascal corpus + live dump
-│   └── generated/               # Checked-in generated test EXEs and live_dump/
-└── tests/                       # Comprehensive pytest suite (20 tests covering every stage)
-```
+See [`llms.txt`](llms.txt) for the complete JSON output and error schemas across all CLI commands. Every command accepts `--json` and returns structured JSON errors on failure.
 
 ## License
 

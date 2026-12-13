@@ -17,7 +17,7 @@ from dos16re.abi import (
 )
 from dos16re.decompile import decompile_function, decompile_program
 from dos16re.emu import Dos16Oracle, enrich_with_traces
-from dos16re.export import export_ghidra_bundle
+from dos16re.export import export_ghidra_bundle, generate_audit_reports
 from dos16re.flatten import build_xref_database, flatten_program
 from dos16re.ingest import (
     build_manifest_from_dumps,
@@ -231,16 +231,33 @@ def _cmd_decompile(args: argparse.Namespace) -> int:
     if args.func:
         fn = _resolve_func_selector(args.func, functions)
         if fn is None:
-            print(f"Error: function {args.func!r} not found", file=sys.stderr)
-            return 1
+            raise ValueError(f"Function {args.func!r} not found")
         df = decompile_function(program, xref_db, functions, fn, style=style, sig_matcher=matcher)
         code = df.pascal_code if style == "pascal" and df.pascal_code else df.c_code
         if args.out:
             out_p = Path(args.out)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(code + "\n", encoding="utf-8")
-            print(f"Wrote {fn.name} to {out_p}")
-        else:
+            if not args.json:
+                print(f"Wrote {fn.name} to {out_p}")
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "ok": True,
+                        "command": "decompile",
+                        "data": {
+                            "function": fn.to_dict(),
+                            "style": style,
+                            "code": code,
+                            "rounding_idioms": df.ir.extra_metadata.get("rounding_idioms", []),
+                        },
+                    },
+                    indent=2,
+                )
+            )
+        elif not args.out:
             print(code)
         return 0
 
@@ -264,7 +281,47 @@ def _cmd_decompile(args: argparse.Namespace) -> int:
             by_region.setdefault(df.info.region_id, []).append(code)
         for rid, blocks in by_region.items():
             (out_dir / f"{rid}{ext}").write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
-        print(f"Decompiled {len(decompiled)} functions into {out_dir}")
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "ok": True,
+                        "command": "decompile",
+                        "data": {"out_dir": str(out_dir), "functions_decompiled": len(decompiled), "style": style},
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Decompiled {len(decompiled)} functions into {out_dir}")
+    elif args.json:
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "ok": True,
+                    "command": "decompile",
+                    "data": {
+                        "style": style,
+                        "functions": [
+                            {
+                                "name": decompiled[fa].info.name,
+                                "flat_addr": f"0x{fa:08X}",
+                                "provenance": decompiled[fa].info.provenance(),
+                                "code": (
+                                    decompiled[fa].pascal_code
+                                    if style == "pascal" and decompiled[fa].pascal_code
+                                    else decompiled[fa].c_code
+                                ),
+                            }
+                            for fa in sorted(decompiled.keys())
+                        ],
+                    },
+                },
+                indent=2,
+            )
+        )
     else:
         for fa in sorted(decompiled.keys()):
             df = decompiled[fa]
@@ -668,6 +725,34 @@ def _cmd_watch_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_report(args: argparse.Namespace) -> int:
+    _, program, xref_db, functions, _, matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    res = generate_audit_reports(
+        program,
+        xref_db,
+        functions,
+        args.out,
+        who_writes_targets=args.who_writes or [],
+        reachable_targets=args.reachable or [],
+        reachable_from=args.entry,
+        gate_targets=args.gate or [],
+        sig_matcher=matcher,
+    )
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "report", "data": res}, indent=2))
+    else:
+        print(f"Generated {res['pages_written']} Markdown audit report page(s) in {res['out_dir']} (index: {res['index_md']})")
+        for p in res["pages"]:
+            print(f"  - {p['question']} -> {p['file']}")
+    return 0
+
+
 def _cmd_export_ghidra(args: argparse.Namespace) -> int:
     _, program, xref_db, functions, _, _ = _load_pipeline(
         args.target,
@@ -732,6 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--overlay", type=int, default=None, help="Filter decompilation to a specific overlay_id")
     p_dec.add_argument("--style", choices=["c", "pascal"], default="c", help="Output language style (default: c)")
     p_dec.add_argument("--out", default=None, help="Output file (with --func) or directory (batch mode)")
+    p_dec.add_argument("--json", action="store_true", help="Output JSON")
     p_dec.set_defaults(func_handler=_cmd_decompile)
 
     p_ver = sub.add_parser("verify", help="Verify decompiler fidelity (vs Unicorn) or external oracle (real-app I/O captures)")
@@ -817,7 +903,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_wr.add_argument("--json", action="store_true", help="Output JSON")
     p_wr.set_defaults(func_handler=_cmd_watch_run)
 
-    p_gh = sub.add_parser("export-ghidra", help="Export flattened overlay map, resolved thunks, and Ghidra import script")
+    p_rep = sub.add_parser("report", help="Write one auditable Markdown page per question (who-writes / reachable / gate)")
+    _add_common(p_rep)
+    p_rep.add_argument("--who-writes", action="append", default=[], help="Target location for who-writes page (repeatable)")
+    p_rep.add_argument("--reachable", action="append", default=[], help="Target function for reachable page (repeatable)")
+    p_rep.add_argument("--from", dest="entry", default=None, help="Starting entry function for reachable pages")
+    p_rep.add_argument("--gate", action="append", default=[], help="Target function for gate page (repeatable)")
+    p_rep.add_argument("--out", required=True, help="Output directory for Markdown audit pages")
+    p_rep.add_argument("--json", action="store_true", help="Output JSON")
+    p_rep.set_defaults(func_handler=_cmd_report)
+
+    p_gh = sub.add_parser("export-ghidra", help="Export OVERLAY address-space map, resolved thunks, and Ghidra import script")
     _add_common(p_gh)
     p_gh.add_argument("--out", required=True, help="Output directory for Ghidra bundle & import script")
     p_gh.add_argument("--json", action="store_true", help="Output JSON summary")
@@ -840,6 +936,7 @@ def main(argv: list[str] | None = None) -> int:
                     {
                         "schema_version": 1,
                         "ok": False,
+                        "command": getattr(args, "command", None),
                         "error": {"code": "emulation_unavailable", "message": str(exc)},
                     },
                     indent=2,
@@ -848,6 +945,22 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 2
+    except (ValueError, FileNotFoundError, KeyError, RuntimeError) as exc:
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "ok": False,
+                        "command": getattr(args, "command", None),
+                        "error": {"code": type(exc).__name__.lower(), "message": str(exc)},
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
     finally:
         if getattr(args, "no_emu", False):
             set_no_emu(False)

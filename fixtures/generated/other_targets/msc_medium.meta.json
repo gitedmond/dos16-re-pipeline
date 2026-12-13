@@ -1,0 +1,15 @@
+{
+  "data_offset": 33,
+  "symbols": {
+    "msc_med_main": {
+      "kind": "code",
+      "overlay_id": null,
+      "offset": "0x0000"
+    },
+    "msc_med_helper": {
+      "kind": "code",
+      "overlay_id": null,
+      "offset": "0x0016"
+    }
+  }
+}

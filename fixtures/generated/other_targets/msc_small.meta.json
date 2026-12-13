@@ -1,0 +1,15 @@
+{
+  "data_offset": 31,
+  "symbols": {
+    "msc_small_main": {
+      "kind": "code",
+      "overlay_id": null,
+      "offset": "0x0000"
+    },
+    "msc_small_helper": {
+      "kind": "code",
+      "overlay_id": null,
+      "offset": "0x0014"
+    }
+  }
+}

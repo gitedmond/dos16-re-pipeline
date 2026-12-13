@@ -1,0 +1,102 @@
+{
+  "PAS_LSTR_EQ": {
+    "kind": "code",
+    "overlay_id": null,
+    "offset": "0x0100"
+  },
+  "PAS_SET_IN": {
+    "kind": "code",
+    "overlay_id": null,
+    "offset": "0x0140"
+  },
+  "show_popup_box": {
+    "kind": "code",
+    "overlay_id": null,
+    "offset": "0x0180"
+  },
+  "resident_main_entry": {
+    "kind": "code",
+    "overlay_id": null,
+    "offset": "0x0300"
+  },
+  "ovl1_round_half_up_501": {
+    "kind": "code",
+    "overlay_id": 1,
+    "offset": "0x0000"
+  },
+  "ovl1_round_cents_5001": {
+    "kind": "code",
+    "overlay_id": 1,
+    "offset": "0x0019"
+  },
+  "ovl1_fpu_denormal_rate": {
+    "kind": "code",
+    "overlay_id": 1,
+    "offset": "0x0037"
+  },
+  "ovl2_set_exp_flag_indirect": {
+    "kind": "code",
+    "overlay_id": 2,
+    "offset": "0x0000"
+  },
+  "ovl2_guarded_exp_popup": {
+    "kind": "code",
+    "overlay_id": 2,
+    "offset": "0x000F"
+  },
+  "ovl2_dead_legacy_handler": {
+    "kind": "code",
+    "overlay_id": 2,
+    "offset": "0x004B"
+  },
+  "ovl3_rtl_orchestrator": {
+    "kind": "code",
+    "overlay_id": 3,
+    "offset": "0x0000"
+  },
+  "ovl3_nested_outer": {
+    "kind": "code",
+    "overlay_id": 3,
+    "offset": "0x0025"
+  },
+  "ovl3_nested_inner": {
+    "kind": "code",
+    "overlay_id": 3,
+    "offset": "0x0043"
+  },
+  "ovl3_check_class_in_set": {
+    "kind": "code",
+    "overlay_id": 3,
+    "offset": "0x0054"
+  },
+  "state_option": {
+    "kind": "data",
+    "offset": "0x0124",
+    "struct": "StateCfg",
+    "field": "state_option"
+  },
+  "company_code": {
+    "kind": "data",
+    "offset": "0x0130",
+    "struct": "PolicyHdr",
+    "field": "company_code"
+  },
+  "fpu_input_r8": {
+    "kind": "data",
+    "offset": "0x01C0",
+    "struct": "RatingWork",
+    "field": "fpu_input_r8"
+  },
+  "fpu_output_i16": {
+    "kind": "data",
+    "offset": "0x01C8",
+    "struct": "RatingWork",
+    "field": "fpu_output_i16"
+  },
+  "PolicyRec_exp_rating_flag": {
+    "kind": "data",
+    "offset": "0x3B58",
+    "struct": "PolicyRec",
+    "field": "exp_rating_flag"
+  }
+}

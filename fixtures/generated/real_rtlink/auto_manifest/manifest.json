@@ -1,0 +1,345 @@
+{
+  "schema_version": 2,
+  "source_name": "app_rtlink.exe",
+  "source_exe": "C:\\Users\\edmnd\\.gemini\\antigravity\\scratch\\dos16-re-pipeline\\fixtures\\generated\\real_rtlink\\app_rtlink.exe",
+  "rtl_files": [
+    "C:\\Users\\edmnd\\.gemini\\antigravity\\scratch\\dos16-re-pipeline\\fixtures\\generated\\real_rtlink\\shared_rt.rtl"
+  ],
+  "packer_detected": "UNKNOWN_CUSTOM_PACKER",
+  "packer_status": "packed_use_dump",
+  "load_segment": "0x1000",
+  "data_segment": "0x2000",
+  "entry_point": {
+    "segment": "0x1000",
+    "offset": "0x0300"
+  },
+  "resident_bin": "resident.bin",
+  "data_bin": "data.bin",
+  "overlays": [
+    {
+      "overlay_id": 1,
+      "name": "ovl1_app_rtlink",
+      "pool_id": 0,
+      "runtime_segment": "0x3000",
+      "file_offset": "0x430",
+      "source_file": "app_rtlink.exe",
+      "bin": "ovl1.bin",
+      "entry_points": [
+        "0x0000",
+        "0x0019",
+        "0x0037"
+      ],
+      "relocations": [],
+      "solve_report": {
+        "overlay_id": 1,
+        "source_file": "app_rtlink.exe",
+        "solved_file_offset": "0x430",
+        "agreed_count": 3,
+        "total_targets": 3,
+        "confidence": 1.0,
+        "conflicts": [],
+        "ambiguous_candidates": []
+      }
+    },
+    {
+      "overlay_id": 2,
+      "name": "ovl2_app_rtlink",
+      "pool_id": 0,
+      "runtime_segment": "0x3000",
+      "file_offset": "0x480",
+      "source_file": "app_rtlink.exe",
+      "bin": "ovl2.bin",
+      "entry_points": [
+        "0x0000",
+        "0x000F"
+      ],
+      "relocations": [
+        {
+          "offset": "0x0022",
+          "segment": "0x0000"
+        },
+        {
+          "offset": "0x0032",
+          "segment": "0x0000"
+        },
+        {
+          "offset": "0x003F",
+          "segment": "0x0000"
+        }
+      ],
+      "solve_report": {
+        "overlay_id": 2,
+        "source_file": "app_rtlink.exe",
+        "solved_file_offset": "0x480",
+        "agreed_count": 2,
+        "total_targets": 2,
+        "confidence": 1.0,
+        "conflicts": [],
+        "ambiguous_candidates": []
+      }
+    },
+    {
+      "overlay_id": 3,
+      "name": "ovl3_shared_rt",
+      "pool_id": 0,
+      "runtime_segment": "0x3000",
+      "file_offset": "0x10",
+      "source_file": "shared_rt.rtl",
+      "bin": "ovl3.bin",
+      "entry_points": [
+        "0x0000",
+        "0x0025",
+        "0x0054"
+      ],
+      "relocations": [
+        {
+          "offset": "0x0009",
+          "segment": "0x0000"
+        },
+        {
+          "offset": "0x0017",
+          "segment": "0x0000"
+        },
+        {
+          "offset": "0x001C",
+          "segment": "0x0000"
+        },
+        {
+          "offset": "0x0060",
+          "segment": "0x0000"
+        }
+      ],
+      "solve_report": {
+        "overlay_id": 3,
+        "source_file": "shared_rt.rtl",
+        "solved_file_offset": "0x10",
+        "agreed_count": 3,
+        "total_targets": 3,
+        "confidence": 1.0,
+        "conflicts": [],
+        "ambiguous_candidates": []
+      }
+    }
+  ],
+  "thunks": [
+    {
+      "thunk_id": 0,
+      "resident_segment": "0x1000",
+      "resident_offset": "0x0000",
+      "stub_size": 9,
+      "pattern_name": "rtlink_e8_ea_idx8",
+      "target_overlay_id": 1,
+      "target_offset": "0x0000",
+      "target_seg": "0x3000",
+      "manager_offset": "0x0280"
+    },
+    {
+      "thunk_id": 1,
+      "resident_segment": "0x1000",
+      "resident_offset": "0x0009",
+      "stub_size": 9,
+      "pattern_name": "rtlink_e8_ea_idx8",
+      "target_overlay_id": 1,
+      "target_offset": "0x0019",
+      "target_seg": "0x3000",
+      "manager_offset": "0x0280"
+    },
+    {
+      "thunk_id": 2,
+      "resident_segment": "0x1000",
+      "resident_offset": "0x0012",
+      "stub_size": 9,
+      "pattern_name": "rtlink_e8_ea_idx8",
+      "target_overlay_id": 1,
+      "target_offset": "0x0037",
+      "target_seg": "0x3000",
+      "manager_offset": "0x0280"
+    },
+    {
+      "thunk_id": 3,
+      "resident_segment": "0x1000",
+      "resident_offset": "0x001B",
+      "stub_size": 9,
+      "pattern_name": "rtlink_e8_ea_idx8",
+      "target_overlay_id": 2,
+      "target_offset": "0x0000",
+      "target_seg": "0x3000",
+      "manager_offset": "0x0280"
+    },
+    {
+      "thunk_id": 4,
+      "resident_segment": "0x1000",
+      "resident_offset": "0x0024",
+      "stub_size": 9,
+      "pattern_name": "rtlink_e8_ea_idx8",
+      "target_overlay_id": 2,
+      "target_offset": "0x000F",
+      "target_seg": "0x3000",
+      "manager_offset": "0x0280"
+    },
+    {
+      "thunk_id": 5,
+      "resident_segment": "0x1000",
+      "resident_offset": "0x002D",
+      "stub_size": 9,
+      "pattern_name": "rtlink_e8_ea_idx8",
+      "target_overlay_id": 3,
+      "target_offset": "0x0000",
+      "target_seg": "0x3000",
+      "manager_offset": "0x0280"
+    },
+    {
+      "thunk_id": 6,
+      "resident_segment": "0x1000",
+      "resident_offset": "0x0036",
+      "stub_size": 9,
+      "pattern_name": "rtlink_e8_ea_idx8",
+      "target_overlay_id": 3,
+      "target_offset": "0x0025",
+      "target_seg": "0x3000",
+      "manager_offset": "0x0280"
+    },
+    {
+      "thunk_id": 7,
+      "resident_segment": "0x1000",
+      "resident_offset": "0x003F",
+      "stub_size": 9,
+      "pattern_name": "rtlink_e8_ea_idx8",
+      "target_overlay_id": 3,
+      "target_offset": "0x0054",
+      "target_seg": "0x3000",
+      "manager_offset": "0x0280"
+    }
+  ],
+  "dumps": [
+    {
+      "dump_id": "dump1",
+      "dump_path": "C:\\Users\\edmnd\\.gemini\\antigravity\\scratch\\dos16-re-pipeline\\fixtures\\generated\\real_rtlink\\dump1.bin",
+      "cs": "0x1000",
+      "ds": "0x2000",
+      "ss": "0x5000",
+      "resident_overlays": {
+        "0x3000": 1
+      },
+      "match_scores": {
+        "0x3000": 1.0
+      }
+    },
+    {
+      "dump_id": "dump2",
+      "dump_path": "C:\\Users\\edmnd\\.gemini\\antigravity\\scratch\\dos16-re-pipeline\\fixtures\\generated\\real_rtlink\\dump2.bin",
+      "cs": "0x1000",
+      "ds": "0x2000",
+      "ss": "0x5000",
+      "resident_overlays": {
+        "0x3000": 2
+      },
+      "match_scores": {
+        "0x3000": 1.0
+      }
+    }
+  ],
+  "symbols": {
+    "PAS_LSTR_EQ": {
+      "kind": "code",
+      "overlay_id": null,
+      "offset": "0x0100"
+    },
+    "PAS_SET_IN": {
+      "kind": "code",
+      "overlay_id": null,
+      "offset": "0x0140"
+    },
+    "show_popup_box": {
+      "kind": "code",
+      "overlay_id": null,
+      "offset": "0x0180"
+    },
+    "resident_main_entry": {
+      "kind": "code",
+      "overlay_id": null,
+      "offset": "0x0300"
+    },
+    "ovl1_round_half_up_501": {
+      "kind": "code",
+      "overlay_id": 1,
+      "offset": "0x0000"
+    },
+    "ovl1_round_cents_5001": {
+      "kind": "code",
+      "overlay_id": 1,
+      "offset": "0x0019"
+    },
+    "ovl1_fpu_denormal_rate": {
+      "kind": "code",
+      "overlay_id": 1,
+      "offset": "0x0037"
+    },
+    "ovl2_set_exp_flag_indirect": {
+      "kind": "code",
+      "overlay_id": 2,
+      "offset": "0x0000"
+    },
+    "ovl2_guarded_exp_popup": {
+      "kind": "code",
+      "overlay_id": 2,
+      "offset": "0x000F"
+    },
+    "ovl2_dead_legacy_handler": {
+      "kind": "code",
+      "overlay_id": 2,
+      "offset": "0x004B"
+    },
+    "ovl3_rtl_orchestrator": {
+      "kind": "code",
+      "overlay_id": 3,
+      "offset": "0x0000"
+    },
+    "ovl3_nested_outer": {
+      "kind": "code",
+      "overlay_id": 3,
+      "offset": "0x0025"
+    },
+    "ovl3_nested_inner": {
+      "kind": "code",
+      "overlay_id": 3,
+      "offset": "0x0043"
+    },
+    "ovl3_check_class_in_set": {
+      "kind": "code",
+      "overlay_id": 3,
+      "offset": "0x0054"
+    },
+    "state_option": {
+      "kind": "data",
+      "offset": "0x0124",
+      "struct": "StateCfg",
+      "field": "state_option"
+    },
+    "company_code": {
+      "kind": "data",
+      "offset": "0x0130",
+      "struct": "PolicyHdr",
+      "field": "company_code"
+    },
+    "fpu_input_r8": {
+      "kind": "data",
+      "offset": "0x01C0",
+      "struct": "RatingWork",
+      "field": "fpu_input_r8"
+    },
+    "fpu_output_i16": {
+      "kind": "data",
+      "offset": "0x01C8",
+      "struct": "RatingWork",
+      "field": "fpu_output_i16"
+    },
+    "PolicyRec_exp_rating_flag": {
+      "kind": "data",
+      "offset": "0x3B58",
+      "struct": "PolicyRec",
+      "field": "exp_rating_flag"
+    }
+  },
+  "trace_file": "..\\watch_trace.jsonl"
+}

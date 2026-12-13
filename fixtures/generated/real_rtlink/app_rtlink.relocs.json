@@ -1,0 +1,17 @@
+{
+  "1": {
+    "source_file": "app_rtlink.exe",
+    "code_size": 80,
+    "relocations": []
+  },
+  "2": {
+    "source_file": "app_rtlink.exe",
+    "code_size": 83,
+    "reloc_file_offset": "0x4E0"
+  },
+  "3": {
+    "source_file": "shared_rt.rtl",
+    "code_size": 102,
+    "reloc_file_offset": "0x80"
+  }
+}

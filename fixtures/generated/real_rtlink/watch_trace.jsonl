@@ -1,0 +1,2 @@
+{"seq": 41, "cs": "0x3000", "ip": "0x0006", "op": "w", "seg": "0x2000", "off": "0x3B58", "size": 1, "value": 1, "dump_id": "dump2", "base_reg": "di", "displacement": 32, "base_value": "0x3B38", "regs": {"ds": "0x2000", "di": "0x3B38", "es": "0x2000", "ss": "0x5000", "ax": "0x0001"}}
+{"seq": 42, "cs": "0x3000", "ip": "0x000F", "op": "r", "seg": "0x2000", "off": "0x0124", "size": 1, "value": 1, "dump_id": "dump2", "regs": {"ds": "0x2000"}}
