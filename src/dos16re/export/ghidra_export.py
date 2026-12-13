@@ -126,6 +126,14 @@ def run():
                 return _resolve_region_addr(region_blocks, rid, rseg, flat_int - fb)
         return toAddr(flat_int)
 
+    try:
+        from ghidra.program.model.listing import CodeUnit
+        plate_cmt = CodeUnit.PLATE_COMMENT
+        eol_cmt = CodeUnit.EOL_COMMENT
+    except Exception:
+        plate_cmt = getattr(listing, "PLATE_COMMENT", 3)
+        eol_cmt = getattr(listing, "EOL_COMMENT", 0)
+
     # 2. Label functions inside their respective OVERLAY or resident address spaces
     for func in bundle["functions"]:
         faddr = _flat_to_ghidra_addr(int(func["flat_addr"], 16))
@@ -143,13 +151,13 @@ def run():
         )
         if func.get("runtime_helper"):
             cmt += " | helper=%s" % func["runtime_helper"]
-        listing.setComment(faddr, listing.PLATE_COMMENT, cmt)
+        listing.setComment(faddr, plate_cmt, cmt)
 
         for ia in func.get("indirect_accesses", []):
             pc_addr = _flat_to_ghidra_addr(int(ia["pc_flat_addr"], 16))
             listing.setComment(
                 pc_addr,
-                listing.EOL_COMMENT,
+                eol_cmt,
                 "dos16re trace [dump=%s seq=%s]: %s -> %s (@ data+0x%04X)"
                 % (ia.get("dump_id"), ia.get("seq"), ia["expr"], ia["label"], ia["effective_offset"]),
             )
@@ -157,7 +165,7 @@ def run():
     # 3. Label discovered Pascal LSTRINGs / C strings in the data block
     for s in bundle["strings"]:
         saddr = _flat_to_ghidra_addr(int(s["flat_addr"], 16))
-        listing.setComment(saddr, listing.EOL_COMMENT, 'dos16re %s "%s"' % (s["kind"], s["value"]))
+        listing.setComment(saddr, eol_cmt, 'dos16re %s "%s"' % (s["kind"], s["value"]))
 
     # 4. Rewrite thunk calls and trace-resolved indirect accesses into native Ghidra memory references
     from ghidra.program.model.symbol import RefType, SourceType
