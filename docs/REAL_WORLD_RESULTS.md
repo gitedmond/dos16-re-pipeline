@@ -74,3 +74,36 @@ int16_t sub_25BA(int16_t arg_1) {
     return ax;
 }
 ```
+
+---
+
+## Head-to-Head: Stock Ghidra 11.2.1 vs. `dos16re` (Ghidra Blind Spots)
+
+While Ghidra handles plain unpacked 16-bit MZ binaries well, it struggles on two classic 16-bit DOS patterns: **Borland VROOMM `FBOV` overlays** ([NationalSecurityAgency/ghidra#5543](https://github.com/NationalSecurityAgency/ghidra/issues/5543)) and **Microsoft `INT 34h-3Dh` x87 floating-point emulator binaries**.
+
+Reproduce locally (requires `GHIDRA_HOME` pointing to Ghidra 11.2.1+):
+
+```bash
+GHIDRA_HOME=/path/to/ghidra_11.2.1_PUBLIC python3 scripts/run_ghidra_vs_dos16re.py
+```
+
+### 1. Borland VROOMM `FBOV` Overlaid Executable: `nomad.exe` (425 KB, from Ghidra Issue #5543)
+
+| Metric | Stock Ghidra 11.2.1 | `dos16re` | `dos16re export-ghidra` -> Ghidra 11.2.1 |
+| :--- | ---: | ---: | ---: |
+| Loader behavior | Drops `0x29390` extra bytes at `0x3e9c0` | Parses `FBOV` + `_SEGTABLE_` | Imports all solved overlays into Ghidra |
+| Borland overlays loaded | **0** | **79** (`ovr075`..`ovr153`) | **79** `OVERLAY` blocks (+ resident) |
+| Overlay code recovered | **0 B** | **158,533 B** | **158,533 B** |
+| VROOMM `INT 3Fh` thunks resolved | **0** (66 raw `INT 0x3F` traps) | **784** | **2,199** Ghidra memory references |
+| Overlay functions recovered | **0** | **870** | **1,618** total labels |
+| Total functions recovered | 550 | **1,477** (0 decompile errors) | 1,618 symbols |
+| Wall time | 154.15s | 81.67s | 22.19s (import) |
+
+### 2. Microsoft `INT 34h-3Dh` x87 Emulator Executable: `QB.EXE` (278 KB, QuickBASIC 4.5)
+
+| Metric | Stock Ghidra 11.2.1 | `dos16re` |
+| :--- | ---: | ---: |
+| `INT 34h-3Dh` ops lifted to native x87 FPU | **0** (73 raw `INT 0x34`..`0x3D` traps) | **456** lifted directly to x87 (`fld`/`fadd`/`fmul`/`fstp`/`fwait`) |
+| Functions recovered | 2,099 | 1,913 (0 decompile errors) |
+| Wall time | 279.65s | 98.34s |
+
