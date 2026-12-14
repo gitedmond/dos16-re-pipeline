@@ -77,6 +77,120 @@ def parse_borland_ovr(raw: bytes, source_file: str = "") -> list[OverlayDescript
     return overlays
 
 
+def parse_borland_vroomm_fbov(
+    full_exe: bytes,
+    mz_header_size: int,
+    mz_image_end: int,
+    load_segment: int,
+    source_file: str = "",
+) -> tuple[list[OverlayDescriptor], list[ThunkEntry]]:
+    """Parse a real Borland C++/Pascal VROOMM `FBOV` section appended to an MZ executable.
+
+    Layout (Borland `OVERLAY.LIB` / VROOMM):
+      - At `mz_image_end`: `char[4] "FBOV"`, `uint32 ovrsize`, `uint32 exeinfo`, `int32 segnum`.
+      - At file offset `exeinfo`: `_SEGTABLE_` array of `segnum` 8-byte structs
+        `(uint16 seg, uint16 maxoff, uint16 flags, uint16 minoff)`.
+      - Entries with `flags & 0x0002` are overlay stub segments at file offset
+        `mz_header_size + seg * 16`, beginning with a 32-byte stub header:
+        `0xCD 0x3F`, `uint16 pad`, `uint32 foff` (relative to `fbov_off + 16`),
+        `uint16 codesize`, `uint16 relocsize`, `uint16 nentries`, ...
+        followed at `+0x20` by `nentries` 5-byte `CD 3F <off16> <pad>` thunks.
+    """
+    fbov_off = full_exe.find(BORLAND_FBOV_MAGIC, mz_image_end)
+    if fbov_off < 0 or fbov_off + 16 > len(full_exe):
+        return [], []
+
+    magic, ovrsize, exeinfo, segnum = struct.unpack_from("<4sIIi", full_exe, fbov_off)
+    if magic != BORLAND_FBOV_MAGIC:
+        return [], []
+    if segnum <= 0 or segnum > 4096:
+        return [], []
+    if exeinfo == 0 or exeinfo + segnum * 8 > len(full_exe):
+        return [], []
+    if ovrsize == 0 or fbov_off + 16 + ovrsize > len(full_exe) + 16:
+        return [], []
+
+    overlays: list[OverlayDescriptor] = []
+    thunks: list[ThunkEntry] = []
+    tid = 0
+
+    for seg_idx in range(segnum):
+        seg, maxoff, flags, _minoff = struct.unpack_from("<HHHH", full_exe, exeinfo + seg_idx * 8)
+        if not (flags & 0x0002):
+            continue
+        stub_file_off = mz_header_size + seg * 16
+        if stub_file_off + 32 > len(full_exe):
+            continue
+        if full_exe[stub_file_off : stub_file_off + 2] != b"\xCD\x3F":
+            continue
+
+        _int_op, _pad, foff, codesz, relocsz, nentries = struct.unpack_from(
+            "<HHIHHH", full_exe, stub_file_off
+        )
+        code_file_off = fbov_off + 16 + foff
+        if codesz == 0 or code_file_off + codesz > len(full_exe):
+            continue
+        code = full_exe[code_file_off : code_file_off + codesz]
+
+        # Parse 16-bit intra-overlay relocation offsets immediately following the overlay code
+        relocs: list[RelocationEntry] = []
+        rel_file_off = code_file_off + codesz
+        if relocsz > 0 and rel_file_off + relocsz <= len(full_exe):
+            for rpos in range(0, relocsz - 1, 2):
+                roff = struct.unpack_from("<H", full_exe, rel_file_off + rpos)[0]
+                if roff < codesz:
+                    relocs.append(RelocationEntry(offset=roff, segment=0))
+
+        # Parse 5-byte VROOMM `CD 3F <off16> <pad>` thunks starting at stub + 0x20
+        entry_points: list[int] = []
+        seen_eps: set[int] = set()
+        for k in range(nentries):
+            t_file_off = stub_file_off + 0x20 + k * 5
+            if t_file_off + 5 > len(full_exe):
+                break
+            if full_exe[t_file_off : t_file_off + 2] != b"\xCD\x3F":
+                continue
+            tgt_off = struct.unpack_from("<H", full_exe, t_file_off + 2)[0]
+            if tgt_off < codesz and tgt_off not in seen_eps:
+                seen_eps.add(tgt_off)
+                entry_points.append(tgt_off)
+            thunks.append(
+                ThunkEntry(
+                    thunk_id=tid,
+                    resident_segment=(load_segment + seg) & 0xFFFF,
+                    resident_offset=0x20 + k * 5,
+                    stub_size=5,
+                    pattern_name="borland_vroomm_fbov",
+                    target_overlay_id=seg_idx,
+                    target_offset=tgt_off,
+                )
+            )
+            tid += 1
+
+        overlays.append(
+            OverlayDescriptor(
+                overlay_id=seg_idx,
+                name=f"ovr{seg_idx:03d}",
+                pool_id=0,
+                runtime_segment=(load_segment + seg) & 0xFFFF,
+                file_offset=code_file_off,
+                size=len(code),
+                code=code,
+                relocations=relocs,
+                entry_points=entry_points,
+                source_file=source_file,
+                metadata={
+                    "overlay_format": "borland_vroomm_fbov",
+                    "stub_segment": seg,
+                    "stub_size": maxoff,
+                    "nentries": nentries,
+                },
+            )
+        )
+
+    return overlays, thunks
+
+
 def build_vroomm_stub(ovl_id: int, entry_offset: int) -> bytes:
     """Build a 5-byte Borland VROOMM `INT 3Fh` stub (`CD 3F <ovl_id:u8> <off:u16>`)."""
     return b"\xCD\x3F" + struct.pack("<BH", ovl_id & 0xFF, entry_offset & 0xFFFF)

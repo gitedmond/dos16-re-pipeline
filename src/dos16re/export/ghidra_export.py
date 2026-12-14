@@ -37,7 +37,7 @@ def _seg_addr(seg, off):
 def _resolve_region_addr(region_blocks, region_id, orig_seg, orig_off):
     blk = region_blocks.get(region_id)
     if blk is not None:
-        return blk.getStart().add(orig_off & 0xFFFF)
+        return blk.getStart().add(orig_off)
     return _seg_addr(orig_seg, orig_off)
 
 
@@ -95,10 +95,15 @@ def run():
         existing = mem.getBlock(rid)
         if existing is None:
             # overlay=True creates an authentic Ghidra OVERLAY address space at runtime_segment:0000
+            blk = None
             try:
                 from java.io import ByteArrayInputStream
-                blk = mem.createInitializedBlock(rid, start_addr, ByteArrayInputStream(raw), len(raw), monitor, is_overlay)
-            except Exception:
+                try:
+                    blk = mem.createInitializedBlock(rid, start_addr, ByteArrayInputStream(raw), len(raw), monitor, is_overlay)
+                except:
+                    # In Jython, Java MemoryConflictException is not a Python Exception; fall back to overlay=True
+                    blk = mem.createInitializedBlock(rid, start_addr, ByteArrayInputStream(raw), len(raw), monitor, True)
+            except:
                 blk = mem.createInitializedBlock(rid, start_addr, raw, is_overlay)
             blk.setRead(True)
             blk.setWrite(region["kind"] == "data")

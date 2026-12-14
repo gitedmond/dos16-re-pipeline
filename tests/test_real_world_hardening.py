@@ -236,3 +236,41 @@ def test_disasm16_real_world_8086_186_opcodes() -> None:
         assert ins.mnemonic == exp_mnem, f"{raw.hex()}: got {ins.mnemonic!r}, expected {exp_mnem!r}"
         assert ins.op_str == exp_ops, f"{raw.hex()}: got {ins.op_str!r}, expected {exp_ops!r}"
         assert ins.size == len(raw)
+
+
+def test_borland_vroomm_fbov_segtable_parser() -> None:
+    """Parse real Borland C++/Pascal VROOMM FBOV header + _SEGTABLE_ + 32B stub + 5B INT 3Fh thunks."""
+    import struct
+    from dos16re.ingest.borland import parse_borland_vroomm_fbov
+
+    hdr_sz = 0x20
+    # Resident image: 0x00..0x0F = _SEGTABLE_ (2 entries x 8B), 0x10..0x39 = stub for seg 1 (32B hdr + 2x5B thunks)
+    exeinfo = hdr_sz + 0x00
+    stub_seg = 1  # resident offset 0x10 -> file offset hdr_sz + 0x10
+    ovl_code = b"\x55\x8b\xec\xb8\x2a\x00\x5d\xcb" + b"\x55\x8b\xec\xb8\x07\x00\x5d\xcb"
+    ovl_relocs = struct.pack("<H", 4)
+    stub_hdr = struct.pack("<HHIHHH", 0x3FCD, 0, 0, len(ovl_code), len(ovl_relocs), 2) + b"\x00" * 18
+    stub_thunks = b"\xcd\x3f" + struct.pack("<HB", 0x0000, 0) + b"\xcd\x3f" + struct.pack("<HB", 0x0008, 0)
+    stub_bytes = stub_hdr + stub_thunks
+    segtable = (
+        struct.pack("<HHHH", 0, 0x0010, 0x0001, 0)  # regular code seg
+        + struct.pack("<HHHH", stub_seg, len(stub_bytes), 0x0003, 0)  # overlay stub seg
+    )
+    resident = segtable + stub_bytes
+    mz_image_end = hdr_sz + len(resident)
+    fbov_hdr = struct.pack("<4sIIi", b"FBOV", len(ovl_code) + len(ovl_relocs), exeinfo, 2)
+    full_exe = b"MZ" + b"\x00" * (hdr_sz - 2) + resident + fbov_hdr + ovl_code + ovl_relocs
+
+    overlays, thunks = parse_borland_vroomm_fbov(
+        full_exe, mz_header_size=hdr_sz, mz_image_end=mz_image_end, load_segment=0x1000, source_file="vroomm.exe"
+    )
+    assert len(overlays) == 1
+    assert overlays[0].overlay_id == 1
+    assert overlays[0].code == ovl_code
+    assert overlays[0].entry_points == [0x0000, 0x0008]
+    assert len(overlays[0].relocations) == 1
+    assert overlays[0].relocations[0].offset == 4
+    assert len(thunks) == 2
+    assert [t.target_offset for t in thunks] == [0x0000, 0x0008]
+    assert all(t.pattern_name == "borland_vroomm_fbov" for t in thunks)
+

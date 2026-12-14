@@ -10,6 +10,7 @@ from dos16re.ingest.borland import (
     build_borland_ovr,
     build_vroomm_stub,
     parse_borland_ovr,
+    parse_borland_vroomm_fbov,
     scan_vroomm_thunks,
 )
 from dos16re.ingest.dump_loader import (
@@ -87,9 +88,20 @@ def load_target(
     # Check for appended overlays inside the EXE (Borland FBOV, RTLink RTLK, or chained MZ) or companion .OVR/.OVL/.RTL
     trailing = raw[header.image_end_offset :]
     is_borland = False
-    overlays = parse_borland_ovr(trailing, source_file=path.name)
+    vroomm_thunks: list[ThunkEntry] = []
+    overlays, vroomm_thunks = parse_borland_vroomm_fbov(
+        raw,
+        mz_header_size=header.header_size,
+        mz_image_end=header.image_end_offset,
+        load_segment=load_segment,
+        source_file=path.name,
+    )
     if overlays:
         is_borland = True
+    if not overlays:
+        overlays = parse_borland_ovr(trailing, source_file=path.name)
+        if overlays:
+            is_borland = True
     if not overlays:
         overlays = parse_rtlink_overlay_container(
             trailing,
@@ -142,7 +154,9 @@ def load_target(
         thunk_bounds = (s, e)
 
     valid_ovl_ids = {o.overlay_id for o in overlays} if overlays else None
-    if is_borland and valid_ovl_ids:
+    if vroomm_thunks:
+        thunks = vroomm_thunks
+    elif is_borland and valid_ovl_ids:
         thunks = scan_vroomm_thunks(resident_code, load_segment, valid_ovl_ids)
     else:
         thunks = scan_thunk_table(
