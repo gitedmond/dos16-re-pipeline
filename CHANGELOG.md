@@ -1,6 +1,17 @@
 # Changelog
 
-## Field-Trial Hardening & Operator Workflow Release (Items 1–11)
+## Next-Generation Static Analysis, Workbench, Transpiler & MCP Release
+
+Added 8 zero-dependency capabilities (all 100% compatible with `--no-emu` pure-Python mode, Linux, and Windows):
+
+1. **Static MZ Unpackers (`EXEPACK` & `LZEXE 0.90/0.91`)**: Added `dos16re unpack` and automatic `UnpackerRegistry` integration in [unpackers.py](src/dos16re/ingest/unpackers.py), statically unpacking packed roots while preserving trailing RTLink/FBOV overlays.
+2. **Whole-Program Type Recovery & IR Dataflow Cleanup**: Added `dos16re recover-types` in [type_recovery.py](src/dos16re/decompile/type_recovery.py) (emitting `#pragma pack(1)` C99 structs, scaled arrays, and `DGROUP` globals) and intra-block dead-register elimination `clean_ir_dataflow` in [dataflow.py](src/dos16re/decompile/dataflow.py).
+3. **Pure-Python 16-Bit Symbolic Solver & Decision-Table Extractor**: Added `dos16re solve-path` and `dos16re extract-rules` in [symbolic.py](src/dos16re/query/symbolic.py) to prune infeasible branches, compute concrete verified input witnesses, and emit Markdown/CSV business rule tables.
+4. **Relocation-Invariant Binary Version Diffing**: Added `dos16re diff-bins` in [binary_diff.py](src/dos16re/query/binary_diff.py) to match and classify `identical`, `relocated`, `modified`, `added`, and `removed` functions across overlaid executable versions with canonicalized C99 diffs.
+5. **Single-File Interactive HTML5 RE Workbench**: Added `dos16re workbench` in [workbench.py](src/dos16re/export/workbench.py) generating a self-contained offline HTML5 IDE with synchronized ASM/C99/Pascal views, client-side zoomable SVG CFG graphs, visual overlay memory maps, strings browser, and recovered types viewer.
+6. **Buildable C99 + Python `ctypes` Transpiler & In-Memory Cached MCP Server**: Added `dos16re transpile` ([transpiler.py](src/dos16re/export/transpiler.py) with DGROUP state, B800 VGA text buffer, `INT 21h`/`INT 10h` shims, `Makefile`/`CMakeLists.txt`, and `TranspiledDosApp`) and `dos16re mcp` ([mcp_server.py](src/dos16re/mcp_server.py) exposing 12 cached RE tools over stdio JSON-RPC 2.0).
+
+## Field-Trial Hardening & Operator Workflow Release (Items 1-11)
 
 Summary of before/after behavior from real-world 16-bit Pocket Soft `.RTLink` + 1988 Microsoft Pascal field trials:
 

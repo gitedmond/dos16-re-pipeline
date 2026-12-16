@@ -173,3 +173,28 @@ Response:
   }
 }
 ```
+
+### 19. `dos16re [--no-emu] unpack <target.exe> [--out <unpacked.exe>] --json`
+Response keys inside `data`: `in_path`, `out_path`, `packer_detected` (`EXEPACK | LZEXE | ZPK1 | ...`), `unpacked` (`bool`), `layers`, `input_size`, `output_size`, `entry_point`, `relocation_count`, `trailing_bytes`, `mz_header`.
+
+### 20. `dos16re [--no-emu] recover-types <target> [--out <recovered_types.h>] --json`
+Response keys inside `data`: `globals` (`[{offset, size, c_type, name, readers, writers, symbol_name, string_preview}]`), `arrays`, `structs` (`[{name, total_size, fields, functions}]`), `summary` (`{global_count, array_count, struct_count, functions_analyzed}`), `header_path`, `header_text`.
+
+### 21. `dos16re [--no-emu] solve-path <target> <goal | SEG:OFF | string:SUBSTR> [--from <entry>] [--max-paths 64] --json`
+Response keys inside `data`: `target`, `entry`, `reachable_symbolically` (`bool`), `feasible_count`, `infeasible_paths_pruned`, `feasible_paths` (`[{call_chain, conditions, witness_inputs}]`).
+
+### 22. `dos16re [--no-emu] extract-rules <target> --func <name> [--out rules.md] [--csv rules.csv] [--max-paths 64] --json`
+Response keys inside `data`: `function`, `flat_addr`, `provenance`, `rule_count`, `infeasible_paths_pruned`, `truncated`, `rules` (`[{rule_id, conditions, ds_writes, calls, return_formula, witness_inputs, witness_return}]`).
+
+### 23. `dos16re [--no-emu] diff-bins <old_target> <new_target> [--overlay-a FILE] [--overlay-b FILE] [--out diff.md] --json`
+Response keys inside `data`: `target_a`, `target_b`, `summary` (`{total_a, total_b, identical, relocated, modified, added, removed}`), `identical_functions`, `modified_functions` (`[{func_a, func_b, tier, similarity, relocated, changed_constants, changed_strings, changed_callees, unified_c_diff}]`), `added_functions`, `removed_functions`.
+
+### 24. `dos16re [--no-emu] workbench <target> --out <workbench.html> [--title STR] [--no-pascal] --json`
+Response keys inside `data`: `out_path`, `size_bytes`, `function_count`, `overlay_count`, `string_count`.
+
+### 25. `dos16re [--no-emu] transpile <target> --out <dir> [--entry FUNC]... [--build] [--compiler auto] --json`
+Response keys inside `data`: `out_dir`, `function_count`, `files_written`, `shared_lib` (`str|null`), `abi_manifest` (`str`).
+
+### 26. `dos16re [--no-emu] mcp [--target <default_target>]`
+Starts a stdio JSON-RPC 2.0 MCP server (auto-detecting newline-delimited JSON and `Content-Length` framing) with an in-memory `PipelineCache` exposing 12 tools: `dos16re_inspect`, `dos16re_list_functions`, `dos16re_decompile`, `dos16re_who_writes`, `dos16re_reachable`, `dos16re_gate`, `dos16re_strings`, `dos16re_coverage`, `dos16re_solve_path`, `dos16re_extract_rules`, `dos16re_recover_types`, `dos16re_diff_binaries`.
+

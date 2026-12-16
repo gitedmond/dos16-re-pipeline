@@ -39,6 +39,13 @@ See [`docs/FIELD_GUIDE.md`](docs/FIELD_GUIDE.md) for DOSBox-X workflows, [`docs/
 | Automatic segment inference for unreferenced overlays never captured in any dump or called via constant far call | Supported |
 | Native C compiler backend (`gcc`/`clang`) for external-oracle harness execution | Supported |
 | Live headless Ghidra integration test (executing `import_dos16re_to_ghidra.py` inside a real Ghidra JVM) | Supported |
+| Built-in pure-Python static unpackers for Microsoft `EXEPACK` and Fabrice Bellard `LZEXE 0.90/0.91` (`unpack`, auto-unpack in `load_target`, preserving trailing overlays) | Supported |
+| Whole-program `DGROUP` global, scaled array & pointer struct recovery (`recover-types` -> `#pragma pack(1)` `recovered_types.h`) + safe intra-block IR dead-store cleanup | Supported |
+| Pure-Python 16-bit symbolic path solver (`solve-path`) and actuarial/business decision-table extractor (`extract-rules` -> Markdown/CSV + verified witness inputs) | Supported |
+| Relocation- and overlay-invariant binary version diffing (`diff-bins` -> `identical`/`relocated`/`modified`/`added`/`removed` + canonical C99 diff) | Supported |
+| Standalone offline single-file HTML5 RE workbench (`workbench` -> synchronized ASM/C99/Pascal, SVG CFG viewer, visual overlay memory map, strings & types) | Supported |
+| Buildable modern C99 + Python `ctypes` package transpiler (`transpile` -> `dos16_runtime.h` with DGROUP, B800 VGA, `INT 21h`/`INT 10h` shims & `TranspiledDosApp`) | Supported |
+| In-memory cached stdio JSON-RPC 2.0 MCP server (`mcp` supporting newline and `Content-Length` framing across 12 RE tools) | Supported |
 
 ### Tool Comparison
 
@@ -81,7 +88,7 @@ python -m venv .venv
 # Rebuild all synthetic corpora (MS LINK INT 3Fh, real RTLink + .RTL + 2 dumps, Borland/Clipper/MS C/Pcode)
 .\.venv\Scripts\python.exe -m fixtures.build_corpus
 
-# Run full test suite (66 tests)
+# Run full test suite
 .\.venv\Scripts\pytest.exe -v
 ```
 
@@ -159,6 +166,33 @@ dos16re fuzz work_manifest/manifest.json --func ovl1_round_half_up_501 --trials 
 dos16re --no-emu export-ghidra work_manifest/manifest.json --out out/ghidra
 ```
 Creates `ghidra_bundle.json`, per-region `.bin` files, and `import_dos16re_to_ghidra.py`, which creates one Ghidra **`OVERLAY` memory block (`overlay=True`) per overlay** at its actual 16-bit runtime segment (`3000:0000`) and turns thunk call sites into native Ghidra `RefType.UNCONDITIONAL_CALL` references pointing into the target overlay's `OVERLAY` address space.
+
+### 6. Unpack, Type Recovery, Symbolic Rules, Version Diff, HTML5 Workbench, Transpiler & MCP
+```powershell
+# Statically unpack Microsoft EXEPACK or LZEXE 0.90/0.91 executables (preserving overlays)
+dos16re --no-emu unpack packed_app.exe --out unpacked_app.exe --json
+
+# Recover packed C99 structs, scaled arrays, and DGROUP globals into a header
+dos16re --no-emu recover-types work_manifest/manifest.json --out out/recovered_types.h --json
+
+# Solve concrete witness inputs reaching a target function, address, or string
+dos16re --no-emu solve-path work_manifest/manifest.json show_popup_box --json
+
+# Extract Markdown/CSV business decision tables with verified inputs and formulas
+dos16re --no-emu extract-rules work_manifest/manifest.json --func ovl2_guarded_exp_popup --out rules.md --csv rules.csv
+
+# Diff two binary versions across moved offsets, overlays, constants, and strings
+dos16re --no-emu diff-bins app_v1.exe app_v2.exe --out version_diff.md --json
+
+# Generate an offline single-file HTML5 RE IDE (ASM/C/Pascal, SVG CFG, overlay memory map)
+dos16re --no-emu workbench work_manifest/manifest.json --out out/workbench.html
+
+# Transpile DOS subsystem to a buildable C99 library + Python ctypes runner
+dos16re --no-emu transpile work_manifest/manifest.json --out out/modern_pkg --build --json
+
+# Run stdio JSON-RPC 2.0 MCP server for AI agents
+dos16re --no-emu mcp --target work_manifest/manifest.json
+```
 
 ---
 

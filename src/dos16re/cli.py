@@ -1093,6 +1093,213 @@ def _cmd_export_spec(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_unpack(args: argparse.Namespace) -> int:
+    from dos16re.ingest.unpackers import unpack_mz_file
+
+    res = unpack_mz_file(args.target, out_path=args.out)
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "unpack", "data": res}, indent=2))
+    else:
+        print(
+            f"Target: {res['in_path']} | packer={res['packer_detected'] or 'none'} "
+            f"| unpacked={res['unpacked']} | layers={res['layers']} | entry={res['entry_point']} "
+            f"| relocs={res['relocation_count']} | trailing={res['trailing_bytes']}B"
+        )
+        if res["out_path"]:
+            print(f"Wrote unpacked executable to {res['out_path']}")
+    return 0
+
+
+def _cmd_recover_types(args: argparse.Namespace) -> int:
+    from dos16re.decompile.type_recovery import emit_c_header, recover_program_types
+
+    _image, program, xrefs, functions, _enrichment, _matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    report = recover_program_types(program, xrefs, functions)
+    header_text = emit_c_header(report)
+    header_path: str | None = None
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(header_text, encoding="utf-8")
+        header_path = str(out_p)
+
+    data = {**report.to_dict(), "header_path": header_path, "header_text": header_text}
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "recover-types", "data": data}, indent=2))
+    else:
+        print(header_text)
+    return 0
+
+
+def _cmd_solve_path(args: argparse.Namespace) -> int:
+    from dos16re.query.symbolic import solve_path_to_target
+
+    _image, program, xrefs, functions, _enrichment, _matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    res = solve_path_to_target(
+        program,
+        xrefs,
+        functions,
+        args.goal,
+        entry_selector=args.entry,
+        max_paths=args.max_paths,
+    )
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "solve-path", "data": res}, indent=2))
+    else:
+        print(
+            f"Target: {res['target']} | entry={res['entry']} "
+            f"| reachable_symbolically={res['reachable_symbolically']} "
+            f"| feasible={res['feasible_count']} (pruned={res['infeasible_paths_pruned']})"
+        )
+        for idx, p in enumerate(res["feasible_paths"], 1):
+            print(f"  Path {idx}: chain={' -> '.join(p['call_chain'])}")
+            if p["conditions"]:
+                print(f"    guards:  {' AND '.join(p['conditions'])}")
+            print(f"    witness: {p['witness_inputs']}")
+    return 0
+
+
+def _cmd_extract_rules(args: argparse.Namespace) -> int:
+    from dos16re.query.symbolic import (
+        extract_decision_table,
+        render_decision_table_csv,
+        render_decision_table_markdown,
+    )
+
+    _image, program, xrefs, functions, _enrichment, _matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    report = extract_decision_table(
+        program,
+        xrefs,
+        functions,
+        args.func,
+        max_paths=args.max_paths,
+    )
+    md_text = render_decision_table_markdown(report)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(md_text, encoding="utf-8")
+        report["markdown_path"] = str(out_p)
+    if args.csv:
+        csv_p = Path(args.csv)
+        csv_p.parent.mkdir(parents=True, exist_ok=True)
+        csv_p.write_text(render_decision_table_csv(report), encoding="utf-8")
+        report["csv_path"] = str(csv_p)
+
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "extract-rules", "data": report}, indent=2))
+    else:
+        print(md_text)
+    return 0
+
+
+def _cmd_diff_bins(args: argparse.Namespace) -> int:
+    from dos16re.query.binary_diff import diff_targets, render_binary_diff_markdown
+
+    report = diff_targets(
+        args.old_target,
+        args.new_target,
+        overlay_a=args.overlay_a,
+        overlay_b=args.overlay_b,
+    )
+    md_text = render_binary_diff_markdown(report)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(md_text, encoding="utf-8")
+        report["markdown_path"] = str(out_p)
+
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "diff-bins", "data": report}, indent=2))
+    else:
+        print(md_text)
+    return 0
+
+
+def _cmd_workbench(args: argparse.Namespace) -> int:
+    from dos16re.export.workbench import export_html_workbench
+
+    _image, program, xrefs, functions, _enrichment, _matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    res = export_html_workbench(
+        program,
+        xrefs,
+        functions,
+        args.out,
+        title=args.title,
+        include_pascal=not args.no_pascal,
+    )
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "workbench", "data": res}, indent=2))
+    else:
+        print(
+            f"Wrote interactive HTML5 workbench to {res['out_path']} "
+            f"({res['size_bytes']} bytes, {res['function_count']} functions, {res['overlay_count']} overlays)"
+        )
+    return 0
+
+
+def _cmd_transpile(args: argparse.Namespace) -> int:
+    from dos16re.export.transpiler import transpile_to_modern_package
+
+    _image, program, xrefs, functions, _enrichment, _matcher = _load_pipeline(
+        args.target,
+        trace_path=args.trace,
+        sigs_path=args.sigs,
+        thunk_patterns_path=args.thunk_patterns,
+        overlay_file=args.overlay_file,
+    )
+    res = transpile_to_modern_package(
+        program,
+        xrefs,
+        functions,
+        args.out,
+        entry_funcs=list(args.entry or []) or None,
+        compile_shared_lib=args.build,
+        compiler=args.compiler,
+    )
+    if args.json:
+        print(json.dumps({"schema_version": 1, "ok": True, "command": "transpile", "data": res}, indent=2))
+    else:
+        print(f"Transpiled {res['function_count']} functions to {res['out_dir']} (files={len(res['files_written'])})")
+        if res.get("shared_lib"):
+            print(f"Compiled shared library: {res['shared_lib']}")
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from dos16re.mcp_server import run_mcp_stdio_server
+    from dos16re.runtime_cfg import is_no_emu
+
+    return run_mcp_stdio_server(
+        default_target=args.target,
+        no_emu=bool(getattr(args, "no_emu", False) or is_no_emu()),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dos16re",
@@ -1299,6 +1506,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_gh.add_argument("--out", required=True, help="Output directory for Ghidra bundle & import script")
     p_gh.add_argument("--json", action="store_true", help="Output JSON summary")
     p_gh.set_defaults(func_handler=_cmd_export_ghidra)
+
+    p_unp = sub.add_parser("unpack", help="Detect and statically unpack EXEPACK or LZEXE 0.90/0.91 packed DOS MZ files")
+    p_unp.add_argument("target", help="Path to packed DOS .EXE file")
+    p_unp.add_argument("--no-emu", action="store_true", default=argparse.SUPPRESS)
+    p_unp.add_argument("--out", default=None, help="Optional output path for unpacked .EXE")
+    p_unp.add_argument("--json", action="store_true", help="Output JSON")
+    p_unp.set_defaults(func_handler=_cmd_unpack)
+
+    p_rt = sub.add_parser("recover-types", help="Recover DGROUP globals, arrays, and pointer struct types as a C99 header")
+    _add_common(p_rt)
+    p_rt.add_argument("--out", default=None, help="Optional output .h file path")
+    p_rt.add_argument("--json", action="store_true", help="Output JSON")
+    p_rt.set_defaults(func_handler=_cmd_recover_types)
+
+    p_sp = sub.add_parser("solve-path", help="Solve symbolic path constraints to reach a target function, address, or string")
+    _add_common(p_sp)
+    p_sp.add_argument("goal", help="Target function name, flat addr, SEG:OFF, or 'string:<substr>'")
+    p_sp.add_argument("--from", dest="entry", default=None, help="Optional entry function or address")
+    p_sp.add_argument("--max-paths", type=int, default=64, help="Maximum paths to explore (default: 64)")
+    p_sp.add_argument("--json", action="store_true", help="Output JSON")
+    p_sp.set_defaults(func_handler=_cmd_solve_path)
+
+    p_er = sub.add_parser("extract-rules", help="Extract complete actuarial/business decision table for a function")
+    _add_common(p_er)
+    p_er.add_argument("--func", required=True, help="Target function name, flat addr, or SEG:OFF")
+    p_er.add_argument("--out", default=None, help="Optional Markdown decision table output path")
+    p_er.add_argument("--csv", default=None, help="Optional CSV decision table output path")
+    p_er.add_argument("--max-paths", type=int, default=64, help="Maximum paths to explore (default: 64)")
+    p_er.add_argument("--json", action="store_true", help="Output JSON")
+    p_er.set_defaults(func_handler=_cmd_extract_rules)
+
+    p_db = sub.add_parser("diff-bins", help="Relocation- and overlay-invariant binary version diff across two DOS targets")
+    p_db.add_argument("old_target", help="Baseline v1 .EXE or manifest .JSON")
+    p_db.add_argument("new_target", help="Updated v2 .EXE or manifest .JSON")
+    p_db.add_argument("--no-emu", action="store_true", default=argparse.SUPPRESS)
+    p_db.add_argument("--overlay-a", default=None, help="Optional companion overlay file for old_target")
+    p_db.add_argument("--overlay-b", default=None, help="Optional companion overlay file for new_target")
+    p_db.add_argument("--out", default=None, help="Optional Markdown diff report output path")
+    p_db.add_argument("--json", action="store_true", help="Output JSON")
+    p_db.set_defaults(func_handler=_cmd_diff_bins)
+
+    p_wb = sub.add_parser("workbench", help="Generate a standalone offline single-file HTML5 interactive RE workbench")
+    _add_common(p_wb)
+    p_wb.add_argument("--out", required=True, help="Output HTML file path")
+    p_wb.add_argument("--title", default=None, help="Optional workbench page title")
+    p_wb.add_argument("--no-pascal", action="store_true", help="Omit Pascal pseudocode view")
+    p_wb.add_argument("--json", action="store_true", help="Output JSON")
+    p_wb.set_defaults(func_handler=_cmd_workbench)
+
+    p_tr = sub.add_parser("transpile", help="Transpile analyzed DOS subsystem into a buildable C99 + Python ctypes package")
+    _add_common(p_tr)
+    p_tr.add_argument("--out", required=True, help="Output package directory")
+    p_tr.add_argument("--entry", action="append", default=[], help="Entry function name to include (repeatable; defaults to all)")
+    p_tr.add_argument("--build", action="store_true", help="Compile shared library immediately using gcc/clang")
+    p_tr.add_argument("--compiler", default="auto", help="C compiler for --build (auto, gcc, clang, or path)")
+    p_tr.add_argument("--json", action="store_true", help="Output JSON")
+    p_tr.set_defaults(func_handler=_cmd_transpile)
+
+    p_mcp = sub.add_parser("mcp", help="Run stdio JSON-RPC 2.0 MCP server for AI reverse-engineering agents")
+    p_mcp.add_argument("--no-emu", action="store_true", default=argparse.SUPPRESS)
+    p_mcp.add_argument("--target", default=None, help="Optional default DOS .EXE or manifest .JSON path")
+    p_mcp.set_defaults(func_handler=_cmd_mcp)
 
     return parser
 

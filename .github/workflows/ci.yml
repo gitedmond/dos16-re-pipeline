@@ -44,7 +44,7 @@ jobs:
         env:
           DOS16RE_NO_EMU: "1"
         run: |
-          pytest -v tests/test_no_emu_pure_python.py tests/test_ingest_and_flatten.py tests/test_pascal_abi_and_sigs.py
+          pytest -v tests/test_no_emu_pure_python.py tests/test_ingest_and_flatten.py tests/test_pascal_abi_and_sigs.py tests/test_unpackers.py tests/test_type_and_dataflow.py tests/test_symbolic_and_rules.py tests/test_binary_diff.py tests/test_workbench.py tests/test_mcp_and_transpiler.py tests/test_million_x_cli_integration.py
           dos16re --no-emu inspect fixtures/generated/real_rtlink/auto_manifest/manifest.json --json
           dos16re --no-emu who-writes fixtures/generated/real_rtlink/auto_manifest/manifest.json DS:3B58 --json
           dos16re --no-emu reachable fixtures/generated/real_rtlink/auto_manifest/manifest.json ovl2_dead_legacy_handler --from resident_main_entry --json
