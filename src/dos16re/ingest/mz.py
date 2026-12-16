@@ -72,9 +72,9 @@ class UnpackerRegistry:
             return unpacked_mz
 
         self.register("ZPK1", _detect_zpk1, _unpack_zpk1)
+        from dos16re.ingest.unpackers import register_builtin_unpackers
 
-
-DEFAULT_UNPACKER_REGISTRY = UnpackerRegistry()
+        register_builtin_unpackers(self)
 
 
 def detect_known_packer_signature(raw: bytes, header: MZHeader) -> str | None:
@@ -279,3 +279,6 @@ def pack_mz_with_zpk1(unpacked_mz: bytes) -> bytes:
         initial_sp=hdr.initial_sp,
         trailing_data=trailing,
     )
+
+
+DEFAULT_UNPACKER_REGISTRY = UnpackerRegistry()
