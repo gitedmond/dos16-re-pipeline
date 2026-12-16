@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Pure Python --no-emu](https://img.shields.io/badge/static%20mode-pure%20Python%20--no--emu-brightgreen.svg)](#pure-python---no-emu-mode)
 
-A reverse-engineering, overlay-flattening, behavioural-query, and decompiler-fidelity toolkit for **16-bit real-mode MS-DOS applications**, focused on **Pocket Soft `.RTLink` (`E8/EA/idx` thunks, raw overlays, shared `.RTL` libraries)**, **1988 Microsoft Pascal 4.0 (`INT 34h-3Dh` x87 emulator, `INT 75h` traps, `LSTRING`, `SET`, nested static links)**, and live **DOSBox-X** multi-dump analysis.
+A super-duper niche reverse-engineering, overlay-flattening, behavioural-query, and decompiler-fidelity toolkit for **16-bit real-mode MS-DOS applications**, focused on **Pocket Soft `.RTLink` (`E8/EA/idx` thunks, raw overlays, shared `.RTL` libraries)**, **1988 Microsoft Pascal 4.0 (`INT 34h-3Dh` x87 emulator, `INT 75h` traps, `LSTRING`, `SET`, nested static links)**, and live **DOSBox-X** multi-dump analysis.
 
 See [`docs/FIELD_GUIDE.md`](docs/FIELD_GUIDE.md) for DOSBox-X workflows, [`docs/REAL_WORLD_RESULTS.md`](docs/REAL_WORLD_RESULTS.md) for real-world FreeDOS validation benchmarks, [`harness/README.md`](harness/README.md) for the headless DOSBox-X test harness, and [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 
