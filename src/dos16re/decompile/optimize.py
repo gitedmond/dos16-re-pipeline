@@ -22,6 +22,7 @@ from dos16re.decompile.ir import (
 )
 
 
+from dos16re.decompile.dataflow import clean_ir_dataflow
 from dos16re.decompile.rounding import recognize_rounding_idiom
 
 
@@ -40,7 +41,7 @@ def optimize_ir(ir_func: IRFunction) -> IRFunction:
 
     if idioms_found:
         ir_func.extra_metadata["rounding_idioms"] = idioms_found
-    return ir_func
+    return clean_ir_dataflow(ir_func)
 
 
 def _fold_expr(expr: Expr, idioms_out: list[dict[str, str]] | None = None) -> Expr:

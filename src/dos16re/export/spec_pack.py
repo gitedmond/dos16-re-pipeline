@@ -101,10 +101,16 @@ def export_clean_room_spec_pack(
         except Exception:
             pass
 
-    # Reference compilable C99 translation unit
+    # Reference compilable C99 translation unit & recovered C99 types header
     unit_src, _sigs = build_native_c_unit(decompiled_c)
     ref_c_path = ref_dir / "lifted_subsystem.c"
     ref_c_path.write_text(unit_src, encoding="utf-8")
+
+    from dos16re.decompile.type_recovery import emit_c_header, recover_program_types
+
+    type_report = recover_program_types(program, xref_db, functions)
+    ref_h_path = ref_dir / "recovered_types.h"
+    ref_h_path.write_text(emit_c_header(type_report), encoding="utf-8")
 
     # Optional recovered binary file schemas
     schemas_summary: dict[str, Any] = {"schema_count": 0, "files_written": [], "schemas": []}
@@ -162,6 +168,7 @@ def export_clean_room_spec_pack(
         f"- **Recovered file schemas:** `{schemas_summary['schema_count']}`",
         f"- **Screen maps included:** `{len(screens_written) // 2}`",
         f"- **Reference C99 unit:** `reference/lifted_subsystem.c`",
+        f"- **Recovered C99 types header:** `reference/recovered_types.h`",
         f"- **Golden vectors:** `golden/vectors.json`",
         "",
         "## Functions in Subsystem",
@@ -204,6 +211,7 @@ def export_clean_room_spec_pack(
         "out_dir": str(out),
         "spec_md": str(spec_md_path),
         "reference_c": str(ref_c_path),
+        "recovered_types_h": str(ref_h_path),
         "golden_vectors": str(vectors_path),
         "function_count": len(subsystem_funcs),
         "functions": [f.name for f in subsystem_funcs],
@@ -211,6 +219,7 @@ def export_clean_room_spec_pack(
         "screen_files": screens_written,
         "rounding_idiom_count": len(rounding_notes),
         "gate_count": len(gate_notes),
+        "recovered_type_summary": type_report.summary,
     }
     (out / "manifest_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
